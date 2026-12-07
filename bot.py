@@ -1,565 +1,315 @@
-import os
-import re
-import ssl
-import json
-import time
-import socket
-import hashlib
-import secrets
-import string
-import ipaddress
-import threading
-import urllib.parse
+"""MadArSecurityBot by MR3TO
+Practical defensive utility bot. Set BOT_TOKEN and optional ADMIN_IDS in host env.
+Network discovery is limited to the bot host's own LAN; remote checks require authorization.
+Load testing is intentionally bounded and sequential (max 20 seconds, 1 request/second).
+"""
+import os, re, ssl, json, time, socket, hashlib, secrets, string, ipaddress, threading, urllib.parse, platform, shutil, subprocess
 from datetime import datetime, timezone
-
+from io import BytesIO
 import requests
 import telebot
 from telebot import types
+try:
+    import psutil
+except ImportError:
+    psutil = None
 
-# MadArSecurityBot - MR3TO
-# Safe starter build: real local utilities + clearly marked integrations.
-# Set BOT_TOKEN in your hosting environment. Never put tokens in this file.
+TOKEN = os.getenv('BOT_TOKEN', '').strip()
+ADMIN_IDS = {int(x) for x in os.getenv('ADMIN_IDS','').split(',') if x.strip().isdigit()}
+MAX_FILE_SIZE = 15 * 1024 * 1024
+MAX_LOAD_SECONDS = 20
+LOAD_INTERVAL = 1.0
+bot = telebot.TeleBot(TOKEN, parse_mode='HTML') if TOKEN else None
+states, subscribers = {}, set()
+lock = threading.Lock()
 
-TOKEN = os.getenv("BOT_TOKEN", "").strip()
-ADMIN_IDS = {
-    int(x.strip()) for x in os.getenv("ADMIN_IDS", "").split(",")
-    if x.strip().isdigit()
+MENUS = {
+ '🛡️ الأمن السيبراني': [('فحص إعدادات الأمان','cyber_audit'),('دليل أدوات المختبر','cyber_guide'),('توصيات الحماية','cyber_tips')],
+ '📡 فحص الشبكة وIP': [('معلومات IP عام','net_public'),('تفاصيل IP','net_ip'),('فحص منافذ مصرح','net_ports'),('DNS واسم النطاق','net_dns'),('معلومات شبكة خادم البوت','net_local'),('فحص اتصال Ping','net_ping')],
+ '👤 السوشيال ميديا': [('توليد يوزرات','social_gen'),('فحص رابط حساب عام','social_profile'),('روابط المنصات','social_links'),('نصائح أمان الحسابات','social_security')],
+ '🖥️ إدارة السيرفر': [('حالة السيرفر والموارد','srv_status'),('مساحة التخزين','srv_disk'),('الخدمات والعمليات','srv_process'),('اختبار تحمّل محدود','srv_load'),('سجلات وأوامر التشخيص','srv_help')],
+ '🔐 كلمات المرور وHash': [('توليد كلمة مرور','pw_generate'),('تحليل قوة كلمة مرور','pw_strength'),('تحديد نوع Hash','pw_hash'),('SHA-256 نص','pw_sha')],
+ '🌐 فحص المواقع': [('فحص DNS وTLS','web_scan'),('HTTP Headers','web_headers'),('فحص إعدادات أساسية','web_security')],
+ '📂 تحليل الملفات': [('إرشادات التحليل','file_help'),('فحص ملف ثابت','file_scan')],
+ '🔎 OSINT': [('معلومات نطاق','osint_domain'),('سمعة IP عبر مصدر عام','osint_ip'),('تحليل DNS','osint_dns')],
+ '🧪 مختبر الأجهزة': [('معلومات بيئة الخادم','dev_info'),('بصمة ملف SHA-256','dev_hash'),('إرشادات حماية الجهاز','dev_tips')],
+ '🤖 المساعد الذكي': [('مساعد الشبكة','ai_network'),('مساعد السيرفر','ai_server'),('مساعد الأمن','ai_security')],
+ '🎓 الأكاديمية': [('أساسيات الشبكات','edu_network'),('Linux','edu_linux'),('أمن الويب','edu_web'),('مختبرات CTF','edu_ctf')],
+ '🦠 مختبر البرمجيات الخبيثة': [('تحليل ملف ثابت','file_scan'),('بصمة SHA-256','dev_hash'),('مؤشرات EICAR التجريبية','malware_eicar'),('إرشادات Sandbox','malware_sandbox')],
+ '🚨 الاستجابة للحوادث': [('إنشاء سجل حادثة','ir_new'),('قائمة احتواء حادثة','ir_contain'),('قالب تقرير حادثة','ir_report')],
+ '🛰️ رادار التهديدات': [('بحث CVE','threat_cve'),('سمعة نطاق/IP','threat_reputation'),('مصادر تنبيهات أمنية','threat_feeds')],
+ '📊 التقارير والتحليلات': [('تقرير حالة الخادم','report_server'),('تقرير أمان النطاق','report_domain'),('تصدير ملخص أدوات','report_summary')],
+ '🧪 مختبر CTF': [('تحدي تشفير بسيط','ctf_crypto'),('تحدي تحليل نص','ctf_text'),('قواعد المختبر','ctf_rules')],
+ '🛡️ حماية DDoS': [('فحص حدود الطلبات','ddos_limits'),('خطة حماية السيرفر','ddos_defense'),('اختبار تحمل محدود','srv_load')],
+ '🔌 أمن API': [('فحص ترويسات API','api_headers'),('قواعد حماية API','api_guidance')],
+ '🔔 الإشعارات': [('اشتراك بالتحديثات','notify_on'),('إلغاء الاشتراك','notify_off')],
 }
-MAX_FILE_SIZE = 15 * 1024 * 1024  # 15 MB safety limit
-USERNAME_BATCH_SIZE = 10
+MAIN_ROWS = [list(MENUS.keys())[i:i+2] for i in range(0,len(MENUS),2)] + [['ℹ️ معلومات البوت']]
 
-if not TOKEN:
-    raise RuntimeError("Missing BOT_TOKEN environment variable.")
+def esc(x): return str(x).replace('&','&amp;').replace('<','&lt;').replace('>','&gt;')
+def main_kb():
+    k=types.ReplyKeyboardMarkup(resize_keyboard=True)
+    for row in MAIN_ROWS: k.row(*[types.KeyboardButton(x) for x in row])
+    return k
+def inline(items):
+    k=types.InlineKeyboardMarkup(row_width=2)
+    for label,data in items: k.add(types.InlineKeyboardButton(label,callback_data=data))
+    return k
+def setstate(uid,v):
+    with lock: states[uid]=v
+def getstate(uid):
+    with lock: return states.get(uid)
+def clearstate(uid):
+    with lock: states.pop(uid,None)
+def ask(message, prompt, state):
+    setstate(message.from_user.id,state); bot.send_message(message.chat.id,prompt)
+def parse_host(raw):
+    raw=raw.strip(); p=urllib.parse.urlparse(raw if '://' in raw else 'https://'+raw)
+    if not p.hostname: raise ValueError('عنوان غير صحيح')
+    return p,p.hostname
 
-bot = telebot.TeleBot(TOKEN, parse_mode="HTML")
-user_state = {}
-scan_jobs = {}
-notification_subscribers = set()
-state_lock = threading.Lock()
+def resolve(host): return sorted({x[4][0] for x in socket.getaddrinfo(host,None)})
+def public_ip():
+    r=requests.get('https://api.ipify.org',timeout=7); r.raise_for_status(); return r.text.strip()
+def ip_report(raw):
+    ip=ipaddress.ip_address(raw.strip()); out=[f'IP: <code>{ip}</code>',f'الإصدار: IPv{ip.version}',f'النوع: {"خاص" if ip.is_private else "عام"}',f'Loopback: {ip.is_loopback}',f'Link-local: {ip.is_link_local}',f'Reserved: {ip.is_reserved}']
+    try: out.append('Reverse DNS: '+esc(socket.gethostbyaddr(str(ip))[0]))
+    except Exception: out.append('Reverse DNS: غير متوفر')
+    if ip.is_global:
+        try:
+            d=requests.get(f'https://ipapi.co/{ip}/json/',timeout=6).json()
+            if d.get('error'): raise ValueError()
+            out += [f'الدولة التقريبية: {esc(d.get("country_name","؟"))}',f'المنطقة/المدينة التقريبية: {esc(d.get("region","؟"))} / {esc(d.get("city","؟"))}',f'مزود/ASN: {esc(d.get("org","؟"))}']
+        except Exception: out.append('معلومات الموقع التقريبية غير متاحة')
+    out.append('ملاحظة: تحديد الموقع تقريبي ولا يكشف عنوان المنزل أو موديل الجهاز.')
+    return '\n'.join(out)
+def port_check(host, ports=(21,22,25,53,80,110,143,443,445,3306,3389,5432,8080,8443)):
+    try: ipaddress.ip_address(host)
+    except ValueError: host=parse_host(host)[1]
+    rows=[]
+    for port in ports:
+        s=socket.socket(); s.settimeout(.45)
+        try:
+            if s.connect_ex((host,port))==0: rows.append(str(port))
+        finally: s.close()
+    return rows
 
-MAIN_MENU = [
-    ["🛡️ الأمن السيبراني", "📡 فحص الشبكة وIP"],
-    ["👤 مولّد اليوزرات", "🔐 كلمات المرور وHash"],
-    ["🌐 فحص المواقع", "📂 تحليل الملفات"],
-    ["🧪 مختبر الأجهزة", "🤖 المساعد الذكي"],
-    ["🎓 الأكاديمية", "🔎 OSINT"],
-    ["🔔 الإشعارات", "ℹ️ معلومات البوت"],
-]
-
-def main_keyboard():
-    kb = types.ReplyKeyboardMarkup(resize_keyboard=True)
-    for row in MAIN_MENU:
-        kb.row(*[types.KeyboardButton(x) for x in row])
-    return kb
-
-def inline_menu(items, row_width=2):
-    kb = types.InlineKeyboardMarkup(row_width=row_width)
-    buttons = [types.InlineKeyboardButton(text, callback_data=data) for text, data in items]
-    kb.add(*buttons)
-    return kb
-
-def set_state(uid, value):
-    with state_lock:
-        user_state[uid] = value
-
-def get_state(uid):
-    with state_lock:
-        return user_state.get(uid)
-
-def clear_state(uid):
-    with state_lock:
-        user_state.pop(uid, None)
-
-def safe_html(value):
-    value = str(value)
-    return value.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-
-def is_valid_domain(host):
-    if not host or len(host) > 253:
-        return False
+def domain_report(raw):
+    p,h=parse_host(raw); ips=resolve(h); lines=[f'النطاق: <code>{esc(h)}</code>',f'العناوين: {", ".join(ips) or "لا يوجد"}',f'HTTPS مطلوب: {"نعم" if p.scheme=="https" else "لا"}']
     try:
-        socket.getaddrinfo(host, None)
-        return True
-    except Exception:
-        return False
-
-def parse_host(value):
-    value = value.strip()
-    if not value:
-        raise ValueError("أرسل عنواناً صحيحاً.")
-    candidate = value if "://" in value else "https://" + value
-    parsed = urllib.parse.urlparse(candidate)
-    host = parsed.hostname
-    if not host:
-        raise ValueError("تعذر قراءة اسم النطاق.")
-    return parsed, host
-
-def generate_password(length=20, use_symbols=True):
-    alphabet = string.ascii_letters + string.digits
-    if use_symbols:
-        alphabet += "!@#$%^&*()-_=+[]{}"
-    length = max(8, min(int(length), 128))
+        ctx=ssl.create_default_context()
+        with socket.create_connection((h,443),timeout=5) as s:
+            with ctx.wrap_socket(s,server_hostname=h) as t:
+                c=t.getpeercert(); lines += [f'TLS: {esc(t.version())}',f'انتهاء الشهادة: {esc(c.get("notAfter","غير متاح"))}']
+    except Exception: lines.append('تعذر التحقق من شهادة TLS على المنفذ 443')
+    return '\n'.join(lines)
+def password(n=22):
+    chars=string.ascii_letters+string.digits+'!@#$%_-+=' 
     while True:
-        password = "".join(secrets.choice(alphabet) for _ in range(length))
-        if (any(c.islower() for c in password)
-            and any(c.isupper() for c in password)
-            and any(c.isdigit() for c in password)
-            and (not use_symbols or any(c in "!@#$%^&*()-_=+[]{}" for c in password))):
-            return password
+        x=''.join(secrets.choice(chars) for _ in range(n))
+        if any(c.islower() for c in x) and any(c.isupper() for c in x) and any(c.isdigit() for c in x) and any(c in '!@#$%_-+=' for c in x): return x
+def pwscore(x):
+    score=sum([len(x)>=12,len(x)>=16,bool(re.search('[a-z]',x)),bool(re.search('[A-Z]',x)),bool(re.search(r'\d',x)),bool(re.search(r'[^A-Za-z0-9]',x))])
+    return ('ضعيفة' if score<3 else 'متوسطة' if score<5 else 'قوية')
+def host_metrics():
+    if not psutil: return 'ثبّت psutil لتفعيل مراقبة الموارد.'
+    vm=psutil.virtual_memory(); du=psutil.disk_usage('/'); net=psutil.net_io_counters()
+    return (f'النظام: {esc(platform.platform())}\nCPU: {psutil.cpu_percent(interval=0.5)}%\nRAM: {vm.percent}% ({vm.used//1048576} / {vm.total//1048576} MB)\n'
+            f'التخزين: {du.percent}% ({du.used//1073741824} / {du.total//1073741824} GB)\nرفع الشبكة: {net.bytes_sent//1048576} MB\nتنزيل الشبكة: {net.bytes_recv//1048576} MB')
+def bounded_load(url, seconds):
+    p,h=parse_host(url)
+    if p.scheme!='https': raise ValueError('اختبار التحمل يتطلب HTTPS')
+    if seconds<1 or seconds>MAX_LOAD_SECONDS: raise ValueError(f'المدة من 1 إلى {MAX_LOAD_SECONDS} ثانية فقط')
+    start=time.time(); n=ok=errors=0; total=0.0
+    while time.time()-start<seconds:
+        t=time.time()
+        try:
+            r=requests.get(url,timeout=5,allow_redirects=False,headers={'User-Agent':'MR3TO-Authorized-Load-Test/1.0'})
+            ok+=1; total+=time.time()-t; n+=1
+        except requests.RequestException: errors+=1; n+=1
+        remain=LOAD_INTERVAL-(time.time()-t)
+        if remain>0: time.sleep(remain)
+    avg=(total/ok*1000) if ok else 0
+    return f'الطلبات: {n}\nالناجحة: {ok}\nالأخطاء: {errors}\nمتوسط زمن الاستجابة: {avg:.0f} ms\nالمعدل: {n/max(1,time.time()-start):.2f} طلب/ث\nالمدة: {seconds} ثانية\nالحد الأقصى: طلب واحد بالثانية.'
 
-def password_strength(pw):
-    score = 0
-    if len(pw) >= 12: score += 1
-    if len(pw) >= 16: score += 1
-    if re.search(r"[a-z]", pw): score += 1
-    if re.search(r"[A-Z]", pw): score += 1
-    if re.search(r"\d", pw): score += 1
-    if re.search(r"[^A-Za-z0-9]", pw): score += 1
-    if score <= 2: return "ضعيفة"
-    if score <= 4: return "متوسطة"
-    return "قوية"
+@bot.message_handler(commands=['start','help'])
+def start(m):
+    clearstate(m.from_user.id); bot.send_message(m.chat.id,'أهلاً بك في <b>MadArSecurityBot</b>\nحقوق التطوير: <b>MR3TO</b>\nاختر القسم:',reply_markup=main_kb())
+@bot.message_handler(commands=['cancel'])
+def cancel(m): clearstate(m.from_user.id); bot.send_message(m.chat.id,'تم إلغاء العملية.',reply_markup=main_kb())
+@bot.message_handler(commands=['id'])
+def uid(m): bot.reply_to(m,f'ID: <code>{m.from_user.id}</code>')
+@bot.message_handler(func=lambda m:m.text=='ℹ️ معلومات البوت')
+def info(m): bot.send_message(m.chat.id,'<b>MadArSecurityBot — MR3TO</b>\nأدوات عملية للشبكات والسيرفرات والمواقع والسوشيال وتحليل الملفات. بعض الفحوص تحتاج أن يكون البوت داخل الشبكة أو ربط Agent. لا ترسل أسراراً أو كلمات مرور حقيقية.')
 
-def probable_hash_type(value):
-    value = value.strip()
-    patterns = [
-        (r"^[a-fA-F0-9]{32}$", "MD5 أو تنسيق مشابه"),
-        (r"^[a-fA-F0-9]{40}$", "SHA-1 أو تنسيق مشابه"),
-        (r"^[a-fA-F0-9]{64}$", "SHA-256 أو تنسيق مشابه"),
-        (r"^[a-fA-F0-9]{128}$", "SHA-512 أو تنسيق مشابه"),
-        (r"^\$2[aby]\$\d{2}\$.{53}$", "bcrypt"),
-        (r"^\$argon2(id|i|d)\$", "Argon2"),
-        (r"^\$scrypt\$", "scrypt (قد يختلف التنسيق)"),
-    ]
-    for pattern, name in patterns:
-        if re.match(pattern, value):
-            return name
-    return "غير معروف / تنسيق مخصص"
+@bot.message_handler(func=lambda m:m.text in MENUS)
+def show_menu(m):
+    items=MENUS[m.text]; bot.send_message(m.chat.id,'<b>'+esc(m.text)+'</b>\nاختر الأداة:',reply_markup=inline([(a,b) for a,b in items]))
 
-def make_username(length, include_digits=True, include_underscore=False):
-    chars = string.ascii_lowercase
-    if include_digits:
-        chars += string.digits
-    if include_underscore:
-        chars += "_"
-    return "".join(secrets.choice(chars) for _ in range(length))
+@bot.callback_query_handler(func=lambda c:True)
+def callbacks(c):
+    bot.answer_callback_query(c.id); uid=c.from_user.id; chat=c.message.chat.id; a=c.data
+    if a=='net_public':
+        try: bot.send_message(chat,'IP العام لخادم البوت: <code>'+esc(public_ip())+'</code>')
+        except Exception as e: bot.send_message(chat,'تعذر جلب IP: '+esc(e))
+    elif a=='net_ip': ask(c.message,'أرسل IP لتحليله بالتفصيل.','ip')
+    elif a=='net_ports': ask(c.message,'أرسل IP أو نطاقًا تملكه/مصرحًا لك بفحصه. سيتم فحص مجموعة منافذ شائعة فقط.','ports')
+    elif a=='net_dns' or a=='osint_dns': ask(c.message,'أرسل اسم النطاق لتحليل سجلات DNS الأساسية.','dns')
+    elif a=='net_ping': ask(c.message,'أرسل اسم نطاق أو IP لاختبار الاتصال.','ping')
+    elif a=='net_local':
+        try:
+            hn=socket.gethostname(); addrs=sorted({x[4][0] for x in socket.getaddrinfo(hn,None) if ':' not in x[4][0]})
+            bot.send_message(chat,'شبكة خادم البوت فقط (ليست شبكة هاتفك):\nHostname: <code>'+esc(hn)+'</code>\nIPs: '+', '.join(addrs))
+        except Exception as e: bot.send_message(chat,esc(e))
+    elif a=='social_gen': ask(c.message,'أرسل طول اليوزر (3 إلى 15) وعدد النتائج (1 إلى 100) بهذا الشكل: 4 30','social_gen')
+    elif a=='social_profile': ask(c.message,'أرسل رابط حساب عام. سيجري فحص اتصال أولي فقط ولا يثبت توفر اليوزر أو ملكية الحساب.','profile')
+    elif a=='social_links': bot.send_message(chat,'روابط المنصات الرسمية:\nInstagram: instagram.com\nTikTok: tiktok.com\nSnapchat: snapchat.com\nX: x.com\nTelegram: t.me\nYouTube: youtube.com\nDiscord: discord.com')
+    elif a=='social_security': bot.send_message(chat,'فعّل المصادقة الثنائية، استخدم كلمة مرور فريدة، راجع الجلسات النشطة، لا تشارك رموز OTP، واحذر روابط تسجيل الدخول المزيفة.')
+    elif a=='srv_status': bot.send_message(chat,'<b>حالة خادم البوت</b>\n'+host_metrics())
+    elif a=='srv_disk':
+        if psutil:
+            d=psutil.disk_usage('/'); bot.send_message(chat,f'التخزين: {d.percent}% مستخدم\nالمتاح: {d.free//1073741824} GB')
+        else: bot.send_message(chat,'ثبّت psutil لتفعيل الأداة.')
+    elif a=='srv_process':
+        if psutil:
+            rows=sorted(psutil.process_iter(['pid','name','cpu_percent','memory_percent']),key=lambda p:(p.info.get('memory_percent') or 0),reverse=True)[:10]
+            bot.send_message(chat,'أعلى العمليات استخدامًا للذاكرة:\n'+'\n'.join(f"{p.info['pid']} · {esc(p.info['name'])} · RAM {p.info.get('memory_percent',0):.1f}%" for p in rows))
+        else: bot.send_message(chat,'ثبّت psutil لتفعيل الأداة.')
+    elif a=='srv_load': ask(c.message,'اختبار تحمّل محدود لسيرفرك فقط. أرسل رابط HTTPS والمدة بالثواني (1–20)، مثال:\nhttps://example.com 10\nيُرسل طلبًا واحدًا في الثانية فقط. تأكد من ملكيتك وتصريحك قبل البدء.','load')
+    elif a=='srv_help': bot.send_message(chat,'تشخيص Linux: uptime, df -h, free -h, systemctl --failed, journalctl -p err -n 50. هذه أوامر إرشادية؛ البوت لا ينفذ أوامر shell عشوائية.')
+    elif a=='pw_generate': bot.send_message(chat,'كلمة مرور قوية مقترحة:\n<code>'+password()+'</code>\nاحفظها في مدير كلمات مرور موثوق.')
+    elif a=='pw_strength': ask(c.message,'أرسل كلمة مرور تجريبية فقط، لا ترسل كلمة تستخدمها فعليًا.','strength')
+    elif a=='pw_hash': ask(c.message,'أرسل قيمة Hash لتحديد التنسيق المحتمل فقط.','hash')
+    elif a=='pw_sha': ask(c.message,'أرسل نصًا تجريبيًا لإنشاء SHA-256.','sha')
+    elif a in ('web_scan','web_headers','web_security'): ask(c.message,'أرسل رابط موقع تملكه أو لديك تصريح بفحصه.','web_'+a)
+    elif a=='file_help': bot.send_message(chat,'أرسل ملفًا في المحادثة بعد اختيار «فحص ملف ثابت». سنحسب SHA-256 ونستخرج مؤشرات أولية فقط، دون تشغيل الملف.')
+    elif a=='file_scan': setstate(uid,'file'); bot.send_message(chat,'أرسل الملف الآن (حد أقصى 15MB). لن يتم تشغيله.')
+    elif a=='osint_domain': ask(c.message,'أرسل نطاقًا عامًا لتحليل DNS وTLS.','dns')
+    elif a=='osint_ip': ask(c.message,'أرسل IP عامًا لتحليل معلوماته التقريبية وسمعته الأساسية.','ip')
+    elif a=='dev_info': bot.send_message(chat,'<b>بيئة تشغيل البوت</b>\n'+host_metrics())
+    elif a=='dev_hash': ask(c.message,'أرسل نصًا لحساب SHA-256.','sha')
+    elif a=='dev_tips': bot.send_message(chat,'حدّث النظام، فعّل قفل الشاشة والتشفير، ثبّت التطبيقات من المتاجر الرسمية، راجع الأذونات، واستخدم MFA.')
+    elif a.startswith('ai_'):
+        tips={'ai_network':'IP يحدد نقطة اتصال لا هوية شخص. استخدم DNS وReverse DNS ومعلومات ASN، وتأكد من أن تحديد الموقع تقريبي.','ai_server':'ابدأ بمراقبة CPU وRAM والتخزين والسجلات. خذ نسخة احتياطية قبل أي تغيير.','ai_security':'رتّب المخاطر حسب إمكانية الاستغلال والأثر، ثم أصلح الإعدادات الضعيفة وحدّث الأنظمة.'}
+        bot.send_message(chat,'🤖 مساعد MR3TO:\n'+tips.get(a,'أداة غير متاحة.'))
+    elif a.startswith('edu_'):
+        lessons={'edu_network':'تعلم IPv4 وSubnet وGateway وDNS وTCP/UDP ثم جرّب على مختبرك.','edu_linux':'ابدأ بـ pwd, ls, cd, cat, grep, chmod, systemctl وقراءة السجلات.','edu_web':'تعلم HTTP وCookies وSessions وOWASP Top 10 داخل تطبيق تدريبي محلي.','edu_ctf':'تدرّب على CTF قانوني مثل تحديات محلية مصممة للتعلم.'}
+        bot.send_message(chat,'🎓 '+lessons.get(a,''))
+    elif a=='malware_eicar': bot.send_message(chat,'EICAR سلسلة اختبار مضاد فيروسات غير ضارة مخصصة للتحقق من اكتشاف برامج الحماية. لا تمثل عينة برمجية خبيثة فعلية.')
+    elif a=='malware_sandbox': bot.send_message(chat,'حلّل العينات داخل VM معزولة بلا مجلدات مشتركة أو بيانات شخصية، وخذ Snapshot، وافصل الشبكة أو استخدم شبكة محاكاة. هذا البوت لا يشغّل العينات.')
+    elif a=='ir_new': ask(c.message,'أرسل وصفًا مختصرًا للحادثة (بدون كلمات مرور أو بيانات حساسة).','incident')
+    elif a=='ir_contain': bot.send_message(chat,'قائمة احتواء: اعزل الجهاز المتأثر، أوقف الجلسات المشبوهة، غيّر كلمات المرور من جهاز موثوق، فعّل MFA، احفظ السجلات، ولا تحذف الأدلة قبل توثيقها.')
+    elif a=='ir_report': bot.send_message(chat,'قالب التقرير: وقت الاكتشاف، الأنظمة المتأثرة، المؤشرات، الأثر، الإجراءات، الأدلة المحفوظة، سبب الحادثة، خطة التعافي.')
+    elif a=='threat_cve': ask(c.message,'أرسل رقم CVE مثل CVE-2024-0001 للبحث في قاعدة NVD العامة.','cve')
+    elif a=='threat_reputation': ask(c.message,'أرسل IP أو نطاقًا عامًا لعرض معلومات DNS/ASN المتاحة.','ip')
+    elif a=='threat_feeds': bot.send_message(chat,'مصادر موثوقة: nvd.nist.gov، cisa.gov/known-exploited-vulnerabilities-catalog، cert.europa.eu. تحقق من تاريخ النشر وتأثير الثغرة قبل اتخاذ إجراء.')
+    elif a=='report_server': bot.send_message(chat,'<b>تقرير حالة الخادم</b>\n'+host_metrics())
+    elif a=='report_domain': ask(c.message,'أرسل نطاقًا تملكه لإعداد ملخص DNS/TLS.','dns')
+    elif a=='report_summary': bot.send_message(chat,'الأقسام المتاحة: الشبكة، السيرفر، السوشيال، كلمات المرور، المواقع، الملفات، OSINT، Malware Lab، الحوادث، التهديدات، CTF، API، التقارير.')
+    elif a=='ctf_crypto': bot.send_message(chat,'تحدي: فك Base64 للنص التالي: TVIzVE8gQ1RG. التلميح: استخدم أداة Base64 محلية. هذا تدريب وليس اختراقًا.')
+    elif a=='ctf_text': bot.send_message(chat,'تحدي: ابحث عن الكلمة المتكررة في النص: blue red blue green. الإجابة: blue.')
+    elif a=='ctf_rules': bot.send_message(chat,'استخدم مختبرات تدريبية معزولة فقط. لا تنقل التحديات إلى أنظمة حقيقية دون إذن.')
+    elif a=='ddos_limits': bot.send_message(chat,'اختبار حدود الطلبات يكون تدريجيًا وعلى خادمك فقط. هذا البوت لا ينفذ إغراقًا؛ أداة التحمل المدمجة محدودة بطلب واحد/ثانية و20 ثانية.')
+    elif a=='ddos_defense': bot.send_message(chat,'الحماية: CDN/WAF، Rate Limiting، caching، autoscaling، حظر مصادر الإساءة وفق سجلات موثوقة، مراقبة 5xx وlatency، وخطة تواصل مع مزود الاستضافة.')
+    elif a=='api_headers': ask(c.message,'أرسل رابط endpoint تملكه أو لديك تصريح بفحصه.','web_web_headers')
+    elif a=='api_guidance': bot.send_message(chat,'احمِ API بمصادقة قوية، صلاحيات دقيقة، schema validation، rate limits، سجلات تدقيق، تدوير المفاتيح، وعدم كشف stack traces.')
+    elif a=='notify_on': subscribers.add(uid); bot.send_message(chat,'تم الاشتراك في إشعارات التحديثات خلال تشغيل البوت الحالي.')
+    elif a=='notify_off': subscribers.discard(uid); bot.send_message(chat,'تم إلغاء الاشتراك.')
+    else: bot.send_message(chat,'الأداة غير معروفة.')
 
-def get_public_ip():
-    # This returns the public egress IP of the bot host, NOT the Telegram user's phone.
-    r = requests.get("https://api.ipify.org", timeout=8)
-    r.raise_for_status()
-    return r.text.strip()
-
-def basic_url_check(url):
-    parsed, host = parse_host(url)
-    result = {
-        "host": host,
-        "scheme": parsed.scheme,
-        "https": parsed.scheme == "https",
-        "resolved": False,
-        "ips": [],
-        "notes": [],
-    }
+@bot.message_handler(content_types=['document'])
+def file_handler(m):
+    if getstate(m.from_user.id)!='file': bot.reply_to(m,'افتح تحليل الملفات أولاً.'); return
+    doc=m.document
+    if doc.file_size and doc.file_size>MAX_FILE_SIZE: bot.reply_to(m,'الحد الأقصى 15MB.'); return
     try:
-        infos = socket.getaddrinfo(host, None)
-        ips = sorted({x[4][0] for x in infos})
-        result["resolved"] = True
-        result["ips"] = ips[:10]
-        for ip in ips:
+        fi=bot.get_file(doc.file_id); data=bot.download_file(fi.file_path); digest=hashlib.sha256(data).hexdigest()
+        sample=data[:1024*1024]; findings=[]
+        if b'EICAR-STANDARD-ANTIVIRUS-TEST-FILE' in sample: findings.append('توقيع اختبار EICAR غير الضار موجود.')
+        if doc.file_name.lower().endswith(('.exe','.dll','.apk','.ipa','.so')): findings.append('ملف تنفيذي: لا تشغله قبل فحصه في Sandbox.')
+        findings.append('هذا فحص ثابت أولي، وليس حكمًا بأن الملف سليم أو خبيث.')
+        bot.send_message(m.chat.id,f'📂 <b>تقرير الملف</b>\nالاسم: <code>{esc(doc.file_name)}</code>\nالحجم: {len(data)} bytes\nSHA-256: <code>{digest}</code>\n'+'\n'.join('• '+esc(x) for x in findings))
+    except Exception as e: bot.reply_to(m,'تعذر تحليل الملف: '+esc(e))
+    finally: clearstate(m.from_user.id)
+
+@bot.message_handler(func=lambda m:True,content_types=['text'])
+def text_router(m):
+    uid=m.from_user.id; s=getstate(uid); t=(m.text or '').strip()
+    if not s: bot.reply_to(m,'اختر قسمًا من القائمة أو /start.'); return
+    try:
+        if s=='ip': bot.reply_to(m,ip_report(t))
+        elif s=='ports':
+            bot.reply_to(m,'جاري فحص مجموعة المنافذ الشائعة على الهدف المصرح...'); opened=port_check(t)
+            bot.send_message(m.chat.id,'المنافذ المفتوحة: '+(', '.join(opened) if opened else 'لم يظهر أي منفذ مفتوح ضمن المجموعة المحددة.'))
+        elif s=='dns':
+            p,h=parse_host(t); ips=resolve(h); bot.reply_to(m,f'النطاق: <code>{esc(h)}</code>\nA/AAAA المتاحة: '+', '.join(ips))
+        elif s=='ping':
+            p,h=parse_host(t)
             try:
-                addr = ipaddress.ip_address(ip)
-                if addr.is_private or addr.is_loopback or addr.is_link_local:
-                    result["notes"].append("النطاق يحل إلى عنوان خاص/محلي؛ لا تفحصه إلا إذا كان ضمن بيئتك.")
-            except ValueError:
-                pass
-    except Exception:
-        result["notes"].append("تعذر حل اسم النطاق عبر DNS.")
-    if parsed.scheme != "https":
-        result["notes"].append("الاتصال ليس HTTPS.")
-    result["notes"].append("هذا فحص أولي فقط، ولا يثبت أن الموقع آمن أو خبيث.")
-    return result
+                r=requests.get('https://'+h,timeout=5); bot.reply_to(m,f'استجابة HTTPS: {r.status_code}\nزمن تقريبي: {r.elapsed.total_seconds()*1000:.0f} ms')
+            except Exception as e: bot.reply_to(m,'تعذر الاتصال: '+esc(e))
+        elif s=='social_gen':
+            a=t.split(); length=int(a[0]); count=int(a[1]) if len(a)>1 else 20
+            if not 3<=length<=15 or not 1<=count<=100: raise ValueError('الطول 3–15 والعدد 1–100.')
+            chars=string.ascii_lowercase+string.digits
+            names=[''.join(secrets.choice(chars) for _ in range(length)) for _ in range(count)]
+            bio=BytesIO(('Generated suggestions — availability not verified\n'+'\n'.join(names)).encode()); bio.name='MR3TO_usernames.txt'
+            bot.send_document(m.chat.id,bio,caption='اقتراحات فقط؛ التوفر غير مؤكد ويجب التحقق يدويًا من التطبيق الرسمي.')
+        elif s=='profile':
+            p,h=parse_host(t)
+            if h not in {'instagram.com','www.instagram.com','tiktok.com','www.tiktok.com','snapchat.com','www.snapchat.com','x.com','www.x.com','t.me','www.youtube.com','youtube.com','discord.com'}: raise ValueError('هذا الفحص متاح فقط لروابط المنصات المعروفة.')
+            r=requests.get(t if '://' in t else 'https://'+t,timeout=7,allow_redirects=True,headers={'User-Agent':'Mozilla/5.0'})
+            bot.reply_to(m,f'استجابة الرابط: HTTP {r.status_code}\nالوجهة: {esc(r.url[:250])}\nلا يمكن استنتاج توفر اسم المستخدم من رمز HTTP وحده.')
+        elif s=='strength': bot.reply_to(m,'تقدير القوة: <b>'+pwscore(t)+'</b>');
+        elif s=='hash':
+            ln=len(t); typ={32:'MD5 أو مشابه',40:'SHA-1 أو مشابه',64:'SHA-256 أو مشابه',128:'SHA-512 أو مشابه'}.get(ln,'تنسيق غير معروف أو مخصص')
+            bot.reply_to(m,'النوع المحتمل: '+typ+'\nلا يمكن معرفة النص الأصلي من طول الهاش فقط.')
+        elif s=='sha': bot.reply_to(m,'SHA-256: <code>'+hashlib.sha256(t.encode()).hexdigest()+'</code>')
+        elif s=='incident':
+            bot.reply_to(m,'🚨 <b>تم إنشاء ملخص حادثة</b>\n'+esc(t[:2500])+'\n\nاحفظ وقت الاكتشاف والسجلات الأصلية، ولا تضع أسرارًا في التقرير.')
+        elif s=='cve':
+            if not re.fullmatch(r'CVE-\d{4}-\d{4,}',t.upper()): raise ValueError('صيغة CVE غير صحيحة.')
+            r=requests.get('https://services.nvd.nist.gov/rest/json/cves/2.0',params={'cveId':t.upper()},timeout=10); r.raise_for_status(); data=r.json(); vulns=data.get('vulnerabilities',[])
+            if not vulns: bot.reply_to(m,'لم يتم العثور على هذا CVE في NVD.')
+            else:
+                cve=vulns[0]['cve']; desc=next((x['value'] for x in cve.get('descriptions',[]) if x.get('lang')=='en'),'لا يوجد وصف')
+                bot.reply_to(m,'<b>'+esc(t.upper())+'</b>\n'+esc(desc[:2500])+'\nالمصدر: NVD')
+        elif s.startswith('web_'):
+            p,h=parse_host(t)
+            if s=='web_web_scan': out=domain_report(t)
+            elif s=='web_web_headers':
+                r=requests.get(t if '://' in t else 'https://'+t,timeout=7,allow_redirects=False)
+                keys=['Strict-Transport-Security','Content-Security-Policy','X-Content-Type-Options','X-Frame-Options','Referrer-Policy']
+                out='HTTP '+str(r.status_code)+'\n'+'\n'.join(k+': '+r.headers.get(k,'غير موجود') for k in keys)
+            else:
+                r=requests.get(t if '://' in t else 'https://'+t,timeout=7,allow_redirects=False)
+                checks=['Strict-Transport-Security','Content-Security-Policy','X-Content-Type-Options','X-Frame-Options']
+                out='نتيجة فحص إعدادات أساسية (ليست فحص ثغرات):\n'+'\n'.join(('✅ ' if r.headers.get(k) else '⚠️ ')+k+(': موجود' if r.headers.get(k) else ': غير موجود') for k in checks)
+            bot.reply_to(m,out)
+        elif s=='load':
+            parts=t.rsplit(' ',1)
+            if len(parts)!=2: raise ValueError('الصيغة: https://your-server.example 10')
+            url,secs=parts; seconds=int(secs)
+            host=parse_host(url)[1]
+            if host in {'localhost','127.0.0.1'}: raise ValueError('استخدم اسم نطاق HTTPS صالحًا لخادمك.')
+            bot.reply_to(m,'بدء اختبار تحمّل محدود: طلب واحد بالثانية، مدة أقصاها 20 ثانية.')
+            result=bounded_load(url,seconds); bot.send_message(m.chat.id,'<b>نتيجة اختبار التحمل</b>\n'+esc(result))
+        else: bot.reply_to(m,'هذه الحالة غير معروفة. أرسل /cancel ثم ابدأ من جديد.')
+    except Exception as e: bot.reply_to(m,'تعذر تنفيذ الأداة: '+esc(e))
+    finally: clearstate(uid)
 
-def basic_ssl_check(host):
-    ctx = ssl.create_default_context()
-    with socket.create_connection((host, 443), timeout=8) as sock:
-        with ctx.wrap_socket(sock, server_hostname=host) as ssock:
-            cert = ssock.getpeercert()
-            return {
-                "tls": ssock.version(),
-                "subject": cert.get("subject", []),
-                "issuer": cert.get("issuer", []),
-                "expires": cert.get("notAfter", "غير متاح"),
-            }
+@bot.message_handler(commands=['announce'])
+def announce(m):
+    if m.from_user.id not in ADMIN_IDS: bot.reply_to(m,'هذا الأمر للمدير فقط.'); return
+    msg=m.text.partition(' ')[2].strip()
+    if not msg: bot.reply_to(m,'استخدم /announce نص التحديث'); return
+    sent=0
+    for uid in list(subscribers):
+        try: bot.send_message(uid,'🔔 <b>تحديث جديد من MR3TO</b>\n'+esc(msg)); sent+=1
+        except Exception: pass
+    bot.reply_to(m,f'تم إرسال الإشعار إلى {sent} مشتركًا متصلًا.')
 
-def file_report(path, original_name):
-    size = os.path.getsize(path)
-    sha256 = hashlib.sha256()
-    with open(path, "rb") as f:
-        for chunk in iter(lambda: f.read(1024 * 1024), b""):
-            sha256.update(chunk)
-    digest = sha256.hexdigest()
-    ext = os.path.splitext(original_name)[1].lower()
-    findings = []
-    # EICAR test signature detection (harmless antivirus test string).
-    with open(path, "rb") as f:
-        sample = f.read(min(size, 2 * 1024 * 1024))
-    if b"EICAR-STANDARD-ANTIVIRUS-TEST-FILE" in sample:
-        findings.append("تم العثور على نص اختبار EICAR (ملف اختبار غير ضار، وليس برمجية خبيثة فعلية).")
-    if ext in {".apk", ".ipa", ".exe", ".dll", ".so", ".dylib"}:
-        findings.append("ملف تنفيذي/تطبيقي: لا تقم بتشغيله قبل فحصه بأدوات متخصصة.")
-    if ext in {".zip", ".rar", ".7z"}:
-        findings.append("أرشيف: يحتاج فحص المحتويات الداخلية في بيئة معزولة.")
-    if ext in {".txt", ".pdf", ".doc", ".docx", ".jpg", ".jpeg", ".png"}:
-        findings.append("نوع ملف شائع؛ الامتداد وحده لا يثبت سلامة المحتوى.")
-    return {
-        "name": original_name,
-        "size": size,
-        "sha256": digest,
-        "extension": ext or "بدون امتداد",
-        "findings": findings or ["لم ينفذ هذا الإصدار تحليلًا سلوكيًا أو فحصًا بمضاد فيروسات."],
-    }
-
-def help_text():
-    return (
-        "🛡️ <b>MadArSecurityBot</b>\n"
-        "إصدار تجريبي موسّع\n"
-        "حقوق التطوير: <b>MR3TO</b>\n\n"
-        "بوت تعليمي لأدوات الأمن السيبراني والتحليل الدفاعي.\n"
-        "بعض الأقسام تحتاج خدمة محلية أو محرك تحليل إضافي قبل أن تعمل."
-    )
-
-@bot.message_handler(commands=["start", "help"])
-def start(message):
-    clear_state(message.from_user.id)
-    bot.send_message(
-        message.chat.id,
-        "أهلاً بك في <b>MadArSecurityBot</b> 🛡️\nاختر القسم المطلوب:",
-        reply_markup=main_keyboard()
-    )
-
-@bot.message_handler(commands=["cancel"])
-def cancel(message):
-    clear_state(message.from_user.id)
-    bot.send_message(message.chat.id, "تم إلغاء العملية.", reply_markup=main_keyboard())
-
-@bot.message_handler(commands=["id"])
-def show_id(message):
-    bot.reply_to(message, f"Telegram ID: <code>{message.from_user.id}</code>")
-
-@bot.message_handler(func=lambda m: m.text == "ℹ️ معلومات البوت")
-def bot_info(message):
-    bot.send_message(message.chat.id, help_text(), reply_markup=main_keyboard())
-
-@bot.message_handler(func=lambda m: m.text == "🛡️ الأمن السيبراني")
-def cyber_menu(message):
-    text = (
-        "🛡️ <b>الأمن السيبراني</b>\n"
-        "أدوات مقترحة للمختبرات المصرح بها:\n"
-        "• Nmap: اكتشاف المنافذ والخدمات\n"
-        "• OWASP ZAP / Burp: اختبار تطبيقات الويب\n"
-        "• Nuclei / Nikto: فحوصات أمنية\n"
-        "• Lynis: تدقيق أنظمة Linux\n\n"
-        "تنبيه: هذا البوت لا يشغّل أدوات Kali على FadeHost تلقائياً؛ يلزم عامل محلي/مختبر منفصل."
-    )
-    bot.send_message(message.chat.id, text)
-
-@bot.message_handler(func=lambda m: m.text == "📡 فحص الشبكة وIP")
-def network_menu(message):
-    kb = inline_menu([
-        ("🌍 IP خادم البوت العام", "net_public"),
-        ("✍️ فحص IP أدخله", "net_manual"),
-        ("📡 فحص الشبكة الحالية", "net_local"),
-    ])
-    bot.send_message(
-        message.chat.id,
-        "📡 <b>الشبكة وIP</b>\n"
-        "مهم: عنوان IP العام المعروض هنا هو عنوان خادم البوت، وليس IP هاتفك.\n"
-        "فحص الشبكة الحالية يحتاج تطبيقاً/خدمة مساعدة تعمل داخل نفس شبكة الجهاز.",
-        reply_markup=kb
-    )
-
-@bot.callback_query_handler(func=lambda c: c.data.startswith("net_"))
-def network_callbacks(call):
-    bot.answer_callback_query(call.id)
-    uid = call.from_user.id
-    if call.data == "net_public":
-        try:
-            ip = get_public_ip()
-            bot.send_message(call.message.chat.id, f"IP العام لخادم البوت: <code>{safe_html(ip)}</code>")
-        except Exception as e:
-            bot.send_message(call.message.chat.id, f"تعذر جلب IP الخادم: {safe_html(e)}")
-    elif call.data == "net_manual":
-        set_state(uid, "manual_ip")
-        bot.send_message(call.message.chat.id, "أرسل عنوان IP لفحص صحته ونوعه (خاص/عام).")
-    elif call.data == "net_local":
-        bot.send_message(
-            call.message.chat.id,
-            "فحص الشبكة الحالية غير متاح من بوت سحابي وحده. يلزم تثبيت عميل محلي على جهاز داخل الشبكة، "
-            "ثم يرسل نتائج الأجهزة المصرح بها إلى البوت. لا يمكن للبوت قراءة شبكة هاتفك مباشرة."
-        )
-
-@bot.message_handler(func=lambda m: m.text == "👤 مولّد اليوزرات")
-def usernames_menu(message):
-    kb = inline_menu([
-        ("ثلاثي", "user_3"),
-        ("رباعي", "user_4"),
-        ("إيقاف التوليد", "user_stop"),
-    ])
-    bot.send_message(
-        message.chat.id,
-        "👤 <b>مولّد اليوزرات</b>\n"
-        "يولّد اقتراحات من حروف وأرقام. لا يدّعي التوفر؛ فحص التوفر الفعلي يتطلب وسيلة رسمية متاحة من المنصة.",
-        reply_markup=kb
-    )
-
-@bot.callback_query_handler(func=lambda c: c.data.startswith("user_"))
-def username_callbacks(call):
-    bot.answer_callback_query(call.id)
-    uid = call.from_user.id
-    if call.data == "user_stop":
-        clear_state(uid)
-        bot.send_message(call.message.chat.id, "تم إيقاف التوليد.")
-        return
-    length = 3 if call.data == "user_3" else 4
-    set_state(uid, {"mode": "user_batch", "length": length})
-    rows = [make_username(length) for _ in range(USERNAME_BATCH_SIZE)]
-    bot.send_message(
-        call.message.chat.id,
-        "دفعة اقتراحات (10):\n" + "\n".join(f"<code>{x}</code>" for x in rows) +
-        "\n\nأرسل «دفعة» للحصول على 10 أخرى، أو /cancel للإيقاف."
-    )
-
-@bot.message_handler(func=lambda m: m.text == "🔐 كلمات المرور وHash")
-def passwords_menu(message):
-    kb = inline_menu([
-        ("توليد كلمة مرور", "pw_generate"),
-        ("تحليل قوة كلمة مرور", "pw_strength"),
-        ("تحليل Hash", "pw_hash"),
-        ("إنشاء قاموس تجريبي TXT", "pw_dictionary"),
-    ])
-    bot.send_message(message.chat.id, "🔐 اختر أداة:", reply_markup=kb)
-
-@bot.callback_query_handler(func=lambda c: c.data.startswith("pw_"))
-def password_callbacks(call):
-    bot.answer_callback_query(call.id)
-    uid = call.from_user.id
-    if call.data == "pw_generate":
-        pw = generate_password()
-        bot.send_message(call.message.chat.id, f"كلمة مرور عشوائية:\n<code>{pw}</code>\nالقوة: قوية")
-    elif call.data == "pw_strength":
-        set_state(uid, "pw_strength")
-        bot.send_message(call.message.chat.id, "أرسل كلمة المرور لفحص قوتها. لا ترسل كلمة مرور تستخدمها فعلياً؛ استخدم مثالاً تجريبياً.")
-    elif call.data == "pw_hash":
-        set_state(uid, "hash")
-        bot.send_message(call.message.chat.id, "أرسل سلسلة Hash تجريبية لتحديد نوعها المحتمل. لن نحاول كسرها.")
-    elif call.data == "pw_dictionary":
-        # Safe demo wordlist only; intentionally not a million-entry credential list.
-        words = [
-            "ExamplePassword123!", "TrainingOnly2026!", "BlueSky_Demo7",
-            "LabAccount#42", "SafePractice!908", "SamplePhrase_2026"
-        ]
-        content = "\n".join(words).encode("utf-8")
-        bio = __import__("io").BytesIO(content)
-        bio.name = "MR3TO_training_wordlist.txt"
-        bot.send_document(call.message.chat.id, bio, caption="قاموس تدريبي صغير لأغراض اختبار محلي. لا تستخدمه لتجربة تسجيل الدخول على خدمات الآخرين.")
-
-@bot.message_handler(func=lambda m: m.text == "🌐 فحص المواقع")
-def website_menu(message):
-    set_state(message.from_user.id, "website")
-    bot.send_message(
-        message.chat.id,
-        "🌐 أرسل رابط موقع تملكه أو لديك تصريح بفحصه.\n"
-        "سيتم تنفيذ فحص أولي لـ DNS وHTTPS وشهادة TLS فقط؛ ليس فحص ثغرات كاملاً."
-    )
-
-@bot.message_handler(func=lambda m: m.text == "📂 تحليل الملفات")
-def files_menu(message):
-    bot.send_message(
-        message.chat.id,
-        "📂 أرسل ملفاً (حد أقصى 15MB) لتحليل النوع والحجم وبصمة SHA-256 وبعض المؤشرات الأولية.\n"
-        "لا يشغّل البوت الملفات ولا يثبت أنها سليمة. لا ترسل ملفات شخصية أو سرية."
-    )
-    set_state(message.from_user.id, "await_file")
-
-@bot.message_handler(content_types=["document"])
-def receive_document(message):
-    uid = message.from_user.id
-    if get_state(uid) != "await_file":
-        bot.reply_to(message, "افتح قسم تحليل الملفات أولاً ثم أرسل الملف.")
-        return
-    doc = message.document
-    if doc.file_size and doc.file_size > MAX_FILE_SIZE:
-        bot.reply_to(message, "حجم الملف يتجاوز حد هذا الإصدار (15MB).")
-        return
-    try:
-        info = bot.get_file(doc.file_id)
-        data = bot.download_file(info.file_path)
-        import tempfile
-        suffix = os.path.splitext(doc.file_name or "upload.bin")[1]
-        fd, path = tempfile.mkstemp(suffix=suffix)
-        try:
-            with os.fdopen(fd, "wb") as f:
-                f.write(data)
-            report = file_report(path, doc.file_name or "uploaded_file")
-        finally:
-            try: os.remove(path)
-            except OSError: pass
-        findings = "\n".join("• " + safe_html(x) for x in report["findings"])
-        bot.send_message(
-            message.chat.id,
-            "📂 <b>تقرير أولي</b>\n"
-            f"الاسم: <code>{safe_html(report['name'])}</code>\n"
-            f"الامتداد: {safe_html(report['extension'])}\n"
-            f"الحجم: {report['size']} bytes\n"
-            f"SHA-256: <code>{report['sha256']}</code>\n\n"
-            f"الملاحظات:\n{findings}\n\n"
-            "النتيجة: <b>غير محسومة</b> — هذا ليس محرك مكافحة فيروسات."
-        )
-    except Exception as e:
-        bot.reply_to(message, f"تعذر تحليل الملف: {safe_html(e)}")
-    finally:
-        clear_state(uid)
-
-@bot.message_handler(func=lambda m: m.text == "🧪 مختبر الأجهزة")
-def device_lab(message):
-    bot.send_message(
-        message.chat.id,
-        "🧪 <b>مختبر الأجهزة iPhone وAndroid</b>\n"
-        "يمكن إضافة اقتران بموافقة صاحب الجهاز ومشاركة موقع يفعّلها المستخدم بنفسه، "
-        "وعرض معلومات يشاركها التطبيق بوضوح.\n"
-        "لا يوجد تحكم خفي أو تتبع دون موافقة، ولا يمكن لرسالة تيليجرام وحدها التحكم بالهاتف."
-    )
-
-@bot.message_handler(func=lambda m: m.text == "🤖 المساعد الذكي")
-def ai_menu(message):
-    bot.send_message(
-        message.chat.id,
-        "🤖 <b>المساعد المحلي</b>\n"
-        "هذا الإصدار لا يحتوي نموذجاً لغوياً بمستوى ChatGPT أو DeepSeek. "
-        "تشغيل نموذج محلي حقيقي يتطلب خادماً بموارد مناسبة (خصوصاً RAM/CPU/GPU) وتثبيت النموذج عليه. "
-        "حالياً أستطيع عرض إرشادات ثابتة فقط من دون API أو نموذج مثبت."
-    )
-
-@bot.message_handler(func=lambda m: m.text == "🎓 الأكاديمية")
-def academy(message):
-    kb = inline_menu([
-        ("أساسيات الشبكات", "lesson_network"),
-        ("Linux وKali", "lesson_linux"),
-        ("أمن الويب", "lesson_web"),
-        ("CTF ومختبرات", "lesson_ctf"),
-    ])
-    bot.send_message(message.chat.id, "🎓 اختر درساً:", reply_markup=kb)
-
-@bot.callback_query_handler(func=lambda c: c.data.startswith("lesson_"))
-def lesson_callbacks(call):
-    bot.answer_callback_query(call.id)
-    lessons = {
-        "lesson_network": "الشبكات: IP وDNS وGateway وSubnet وTCP/UDP. ابدأ بمختبر محلي تملكه.",
-        "lesson_linux": "Linux: تعلّم pwd وls وcd وcat وgrep وchmod وإدارة الحزم.",
-        "lesson_web": "أمن الويب: تعلّم HTTP والجلسات وXSS وSQLi ضمن تطبيقات تدريبية محلية.",
-        "lesson_ctf": "CTF: استخدم منصات وتحديات مصممة للتدريب، ولا تختبر أنظمة حقيقية دون إذن."
-    }
-    bot.send_message(call.message.chat.id, "🎓 " + lessons.get(call.data, "درس غير متاح."))
-
-@bot.message_handler(func=lambda m: m.text == "🔎 OSINT")
-def osint_menu(message):
-    bot.send_message(
-        message.chat.id,
-        "🔎 <b>OSINT</b>\n"
-        "يمكن استخدامه لجمع معلومات عامة عن نطاقات تملكها أو لأغراض بحثية مشروعة. "
-        "الربط مع Whois وAmass وtheHarvester وSherlock يحتاج تثبيت الأدوات أو خدمة منفصلة."
-    )
-
-@bot.message_handler(func=lambda m: m.text == "🔔 الإشعارات")
-def notifications(message):
-    uid = message.from_user.id
-    notification_subscribers.add(uid)
-    bot.send_message(
-        message.chat.id,
-        "🔔 تم تسجيل اشتراكك في إشعارات هذا البوت داخل ذاكرة التشغيل الحالية.\n"
-        "تنبيه: الاشتراك لا يستمر بعد إعادة تشغيل الخادم في هذا الإصدار، "
-        "ولا توجد آلية نشر تحديثات تلقائية حتى يضيف المدير تحديثاً."
-    )
-
-@bot.message_handler(commands=["announce"])
-def announce(message):
-    if message.from_user.id not in ADMIN_IDS:
-        bot.reply_to(message, "هذا الأمر للمدير فقط.")
-        return
-    text = message.text.partition(" ")[2].strip()
-    if not text:
-        bot.reply_to(message, "استخدم: /announce نص الإشعار")
-        return
-    sent = 0
-    for uid in list(notification_subscribers):
-        try:
-            bot.send_message(uid, "🔔 <b>تحديث جديد من MR3TO</b>\n" + safe_html(text))
-            sent += 1
-        except Exception:
-            pass
-    bot.reply_to(message, f"تم إرسال الإشعار إلى {sent} مشتركاً في الذاكرة الحالية.")
-
-@bot.message_handler(func=lambda m: True, content_types=["text"])
-def text_router(message):
-    uid = message.from_user.id
-    state = get_state(uid)
-    text = (message.text or "").strip()
-
-    if state == "manual_ip":
-        try:
-            ip = ipaddress.ip_address(text)
-            kind = "خاص" if ip.is_private else "عام"
-            if ip.is_loopback: kind = "Loopback"
-            if ip.is_link_local: kind = "Link-local"
-            bot.reply_to(message, f"العنوان صحيح: <code>{ip}</code>\nالنوع: {kind}")
-        except ValueError:
-            bot.reply_to(message, "صيغة IP غير صحيحة. مثال: 192.168.1.1")
-        clear_state(uid)
-        return
-
-    if state == "pw_strength":
-        bot.reply_to(message, f"تقدير القوة: <b>{password_strength(text)}</b>\nلا تشارك كلمات مرورك الحقيقية.")
-        clear_state(uid)
-        return
-
-    if state == "hash":
-        bot.reply_to(message, f"النوع المحتمل: <b>{safe_html(probable_hash_type(text))}</b>\nلا يمكن استنتاج النص الأصلي من نوع الهاش وحده.")
-        clear_state(uid)
-        return
-
-    if state == "website":
-        try:
-            result = basic_url_check(text)
-            lines = [
-                "🌐 <b>فحص أولي للموقع</b>",
-                f"النطاق: <code>{safe_html(result['host'])}</code>",
-                f"HTTPS: {'نعم' if result['https'] else 'لا'}",
-                f"DNS: {'تم' if result['resolved'] else 'تعذر'}",
-                "العناوين: " + (", ".join(result["ips"]) if result["ips"] else "لا يوجد"),
-            ]
-            if result["https"]:
-                try:
-                    cert = basic_ssl_check(result["host"])
-                    lines.append(f"TLS: {safe_html(cert['tls'])}")
-                    lines.append(f"انتهاء الشهادة: {safe_html(cert['expires'])}")
-                except Exception:
-                    lines.append("تعذر قراءة شهادة TLS.")
-            lines.extend("• " + safe_html(n) for n in result["notes"])
-            bot.reply_to(message, "\n".join(lines))
-        except Exception as e:
-            bot.reply_to(message, f"تعذر فحص الرابط: {safe_html(e)}")
-        clear_state(uid)
-        return
-
-    if isinstance(state, dict) and state.get("mode") == "user_batch":
-        if text.lower() in {"دفعة", "التالي", "next"}:
-            length = state["length"]
-            rows = [make_username(length) for _ in range(USERNAME_BATCH_SIZE)]
-            bot.reply_to(message, "دفعة جديدة:\n" + "\n".join(f"<code>{x}</code>" for x in rows))
-        else:
-            bot.reply_to(message, "أرسل «دفعة» للحصول على 10 اقتراحات أخرى أو /cancel للإيقاف.")
-        return
-
-    bot.reply_to(message, "اختر قسماً من القائمة أو أرسل /start لعرض القائمة.")
-
-print("MadArSecurityBot (MR3TO) is running.")
-bot.infinity_polling(skip_pending=True, timeout=30, long_polling_timeout=30)
+if __name__=='__main__':
+    if not TOKEN: raise SystemExit('ضع BOT_TOKEN في Environment Variables ولا تضعه داخل الملف.')
+    print('MadArSecurityBot by MR3TO started')
+    bot.infinity_polling(skip_pending=True,timeout=30,long_polling_timeout=30)
