@@ -1,518 +1,565 @@
-
 import os
 import re
 import ssl
+import json
+import time
 import socket
+import hashlib
 import secrets
 import string
 import ipaddress
-import random
+import threading
+import urllib.parse
+from datetime import datetime, timezone
+
+import requests
 import telebot
 from telebot import types
-from urllib.parse import urlparse
 
-TOKEN = os.getenv("BOT_TOKEN")
+# MadArSecurityBot - MR3TO
+# Safe starter build: real local utilities + clearly marked integrations.
+# Set BOT_TOKEN in your hosting environment. Never put tokens in this file.
+
+TOKEN = os.getenv("BOT_TOKEN", "").strip()
+ADMIN_IDS = {
+    int(x.strip()) for x in os.getenv("ADMIN_IDS", "").split(",")
+    if x.strip().isdigit()
+}
+MAX_FILE_SIZE = 15 * 1024 * 1024  # 15 MB safety limit
+USERNAME_BATCH_SIZE = 10
+
 if not TOKEN:
-    raise RuntimeError("BOT_TOKEN is missing")
+    raise RuntimeError("Missing BOT_TOKEN environment variable.")
 
-bot = telebot.TeleBot(TOKEN)
+bot = telebot.TeleBot(TOKEN, parse_mode="HTML")
+user_state = {}
+scan_jobs = {}
+notification_subscribers = set()
+state_lock = threading.Lock()
 
-MAIN = [
-    ["🛡️ الأمن السيبراني", "📡 مراقبة الشبكة"],
-    ["🔎 OSINT", "🌍 فحص المواقع"],
-    ["📱 TikTok", "📸 Instagram"],
-    ["👻 Snapchat", "👤 مولد اليوزرات"],
-    ["🔐 كلمات المرور", "📂 تحليل الملفات"],
-    ["🎓 أكاديمية الاختراق", "🤖 الذكاء الاصطناعي"],
-    ["⚙️ الإعدادات", "📊 التقارير"],
+MAIN_MENU = [
+    ["🛡️ الأمن السيبراني", "📡 فحص الشبكة وIP"],
+    ["👤 مولّد اليوزرات", "🔐 كلمات المرور وHash"],
+    ["🌐 فحص المواقع", "📂 تحليل الملفات"],
+    ["🧪 مختبر الأجهزة", "🤖 المساعد الذكي"],
+    ["🎓 الأكاديمية", "🔎 OSINT"],
+    ["🔔 الإشعارات", "ℹ️ معلومات البوت"],
 ]
 
-def keyboard(rows):
+def main_keyboard():
     kb = types.ReplyKeyboardMarkup(resize_keyboard=True)
-    for row in rows:
+    for row in MAIN_MENU:
         kb.row(*[types.KeyboardButton(x) for x in row])
     return kb
 
-def home(chat_id, text="اختر القسم المطلوب:"):
-    bot.send_message(chat_id, text, reply_markup=keyboard(MAIN))
+def inline_menu(items, row_width=2):
+    kb = types.InlineKeyboardMarkup(row_width=row_width)
+    buttons = [types.InlineKeyboardButton(text, callback_data=data) for text, data in items]
+    kb.add(*buttons)
+    return kb
 
-def submenu(chat_id, title, items):
-    rows = [[x] for x in items]
-    rows.append(["🏠 الرئيسية"])
-    bot.send_message(chat_id, title, reply_markup=keyboard(rows))
+def set_state(uid, value):
+    with state_lock:
+        user_state[uid] = value
 
-@bot.message_handler(commands=["start", "menu"])
-def start(message):
-    home(
-        message.chat.id,
-        "🛡️ أهلاً بك في MadArSecurityBot\n"
-        "منصة الأمن السيبراني والتعلّم والتحليل."
+def get_state(uid):
+    with state_lock:
+        return user_state.get(uid)
+
+def clear_state(uid):
+    with state_lock:
+        user_state.pop(uid, None)
+
+def safe_html(value):
+    value = str(value)
+    return value.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+def is_valid_domain(host):
+    if not host or len(host) > 253:
+        return False
+    try:
+        socket.getaddrinfo(host, None)
+        return True
+    except Exception:
+        return False
+
+def parse_host(value):
+    value = value.strip()
+    if not value:
+        raise ValueError("أرسل عنواناً صحيحاً.")
+    candidate = value if "://" in value else "https://" + value
+    parsed = urllib.parse.urlparse(candidate)
+    host = parsed.hostname
+    if not host:
+        raise ValueError("تعذر قراءة اسم النطاق.")
+    return parsed, host
+
+def generate_password(length=20, use_symbols=True):
+    alphabet = string.ascii_letters + string.digits
+    if use_symbols:
+        alphabet += "!@#$%^&*()-_=+[]{}"
+    length = max(8, min(int(length), 128))
+    while True:
+        password = "".join(secrets.choice(alphabet) for _ in range(length))
+        if (any(c.islower() for c in password)
+            and any(c.isupper() for c in password)
+            and any(c.isdigit() for c in password)
+            and (not use_symbols or any(c in "!@#$%^&*()-_=+[]{}" for c in password))):
+            return password
+
+def password_strength(pw):
+    score = 0
+    if len(pw) >= 12: score += 1
+    if len(pw) >= 16: score += 1
+    if re.search(r"[a-z]", pw): score += 1
+    if re.search(r"[A-Z]", pw): score += 1
+    if re.search(r"\d", pw): score += 1
+    if re.search(r"[^A-Za-z0-9]", pw): score += 1
+    if score <= 2: return "ضعيفة"
+    if score <= 4: return "متوسطة"
+    return "قوية"
+
+def probable_hash_type(value):
+    value = value.strip()
+    patterns = [
+        (r"^[a-fA-F0-9]{32}$", "MD5 أو تنسيق مشابه"),
+        (r"^[a-fA-F0-9]{40}$", "SHA-1 أو تنسيق مشابه"),
+        (r"^[a-fA-F0-9]{64}$", "SHA-256 أو تنسيق مشابه"),
+        (r"^[a-fA-F0-9]{128}$", "SHA-512 أو تنسيق مشابه"),
+        (r"^\$2[aby]\$\d{2}\$.{53}$", "bcrypt"),
+        (r"^\$argon2(id|i|d)\$", "Argon2"),
+        (r"^\$scrypt\$", "scrypt (قد يختلف التنسيق)"),
+    ]
+    for pattern, name in patterns:
+        if re.match(pattern, value):
+            return name
+    return "غير معروف / تنسيق مخصص"
+
+def make_username(length, include_digits=True, include_underscore=False):
+    chars = string.ascii_lowercase
+    if include_digits:
+        chars += string.digits
+    if include_underscore:
+        chars += "_"
+    return "".join(secrets.choice(chars) for _ in range(length))
+
+def get_public_ip():
+    # This returns the public egress IP of the bot host, NOT the Telegram user's phone.
+    r = requests.get("https://api.ipify.org", timeout=8)
+    r.raise_for_status()
+    return r.text.strip()
+
+def basic_url_check(url):
+    parsed, host = parse_host(url)
+    result = {
+        "host": host,
+        "scheme": parsed.scheme,
+        "https": parsed.scheme == "https",
+        "resolved": False,
+        "ips": [],
+        "notes": [],
+    }
+    try:
+        infos = socket.getaddrinfo(host, None)
+        ips = sorted({x[4][0] for x in infos})
+        result["resolved"] = True
+        result["ips"] = ips[:10]
+        for ip in ips:
+            try:
+                addr = ipaddress.ip_address(ip)
+                if addr.is_private or addr.is_loopback or addr.is_link_local:
+                    result["notes"].append("النطاق يحل إلى عنوان خاص/محلي؛ لا تفحصه إلا إذا كان ضمن بيئتك.")
+            except ValueError:
+                pass
+    except Exception:
+        result["notes"].append("تعذر حل اسم النطاق عبر DNS.")
+    if parsed.scheme != "https":
+        result["notes"].append("الاتصال ليس HTTPS.")
+    result["notes"].append("هذا فحص أولي فقط، ولا يثبت أن الموقع آمن أو خبيث.")
+    return result
+
+def basic_ssl_check(host):
+    ctx = ssl.create_default_context()
+    with socket.create_connection((host, 443), timeout=8) as sock:
+        with ctx.wrap_socket(sock, server_hostname=host) as ssock:
+            cert = ssock.getpeercert()
+            return {
+                "tls": ssock.version(),
+                "subject": cert.get("subject", []),
+                "issuer": cert.get("issuer", []),
+                "expires": cert.get("notAfter", "غير متاح"),
+            }
+
+def file_report(path, original_name):
+    size = os.path.getsize(path)
+    sha256 = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            sha256.update(chunk)
+    digest = sha256.hexdigest()
+    ext = os.path.splitext(original_name)[1].lower()
+    findings = []
+    # EICAR test signature detection (harmless antivirus test string).
+    with open(path, "rb") as f:
+        sample = f.read(min(size, 2 * 1024 * 1024))
+    if b"EICAR-STANDARD-ANTIVIRUS-TEST-FILE" in sample:
+        findings.append("تم العثور على نص اختبار EICAR (ملف اختبار غير ضار، وليس برمجية خبيثة فعلية).")
+    if ext in {".apk", ".ipa", ".exe", ".dll", ".so", ".dylib"}:
+        findings.append("ملف تنفيذي/تطبيقي: لا تقم بتشغيله قبل فحصه بأدوات متخصصة.")
+    if ext in {".zip", ".rar", ".7z"}:
+        findings.append("أرشيف: يحتاج فحص المحتويات الداخلية في بيئة معزولة.")
+    if ext in {".txt", ".pdf", ".doc", ".docx", ".jpg", ".jpeg", ".png"}:
+        findings.append("نوع ملف شائع؛ الامتداد وحده لا يثبت سلامة المحتوى.")
+    return {
+        "name": original_name,
+        "size": size,
+        "sha256": digest,
+        "extension": ext or "بدون امتداد",
+        "findings": findings or ["لم ينفذ هذا الإصدار تحليلًا سلوكيًا أو فحصًا بمضاد فيروسات."],
+    }
+
+def help_text():
+    return (
+        "🛡️ <b>MadArSecurityBot</b>\n"
+        "إصدار تجريبي موسّع\n"
+        "حقوق التطوير: <b>MR3TO</b>\n\n"
+        "بوت تعليمي لأدوات الأمن السيبراني والتحليل الدفاعي.\n"
+        "بعض الأقسام تحتاج خدمة محلية أو محرك تحليل إضافي قبل أن تعمل."
     )
 
-@bot.message_handler(commands=["help"])
-def help_cmd(message):
-    home(message.chat.id, "استخدم الأزرار للوصول إلى الأدوات.")
+@bot.message_handler(commands=["start", "help"])
+def start(message):
+    clear_state(message.from_user.id)
+    bot.send_message(
+        message.chat.id,
+        "أهلاً بك في <b>MadArSecurityBot</b> 🛡️\nاختر القسم المطلوب:",
+        reply_markup=main_keyboard()
+    )
 
-@bot.message_handler(func=lambda m: m.text == "🏠 الرئيسية")
-def back(message):
-    home(message.chat.id)
+@bot.message_handler(commands=["cancel"])
+def cancel(message):
+    clear_state(message.from_user.id)
+    bot.send_message(message.chat.id, "تم إلغاء العملية.", reply_markup=main_keyboard())
 
-# ---------------- SECURITY ----------------
+@bot.message_handler(commands=["id"])
+def show_id(message):
+    bot.reply_to(message, f"Telegram ID: <code>{message.from_user.id}</code>")
+
+@bot.message_handler(func=lambda m: m.text == "ℹ️ معلومات البوت")
+def bot_info(message):
+    bot.send_message(message.chat.id, help_text(), reply_markup=main_keyboard())
 
 @bot.message_handler(func=lambda m: m.text == "🛡️ الأمن السيبراني")
-def security(message):
-    submenu(message.chat.id, "🛡️ الأمن السيبراني", [
-        "📖 شرح أدوات Kali",
-        "🧪 مختبر الاختراق الأخلاقي",
-        "🔍 شرح الثغرات",
-        "🛡️ نصائح الحماية",
-        "📚 أوامر Linux"
+def cyber_menu(message):
+    text = (
+        "🛡️ <b>الأمن السيبراني</b>\n"
+        "أدوات مقترحة للمختبرات المصرح بها:\n"
+        "• Nmap: اكتشاف المنافذ والخدمات\n"
+        "• OWASP ZAP / Burp: اختبار تطبيقات الويب\n"
+        "• Nuclei / Nikto: فحوصات أمنية\n"
+        "• Lynis: تدقيق أنظمة Linux\n\n"
+        "تنبيه: هذا البوت لا يشغّل أدوات Kali على FadeHost تلقائياً؛ يلزم عامل محلي/مختبر منفصل."
+    )
+    bot.send_message(message.chat.id, text)
+
+@bot.message_handler(func=lambda m: m.text == "📡 فحص الشبكة وIP")
+def network_menu(message):
+    kb = inline_menu([
+        ("🌍 IP خادم البوت العام", "net_public"),
+        ("✍️ فحص IP أدخله", "net_manual"),
+        ("📡 فحص الشبكة الحالية", "net_local"),
     ])
-
-@bot.message_handler(func=lambda m: m.text == "📖 شرح أدوات Kali")
-def kali(message):
     bot.send_message(
         message.chat.id,
-        "🐉 أدوات Kali Linux:\n\n"
-        "Nmap: استكشاف الشبكات المصرّح بها.\n"
-        "Wireshark: تحليل حركة الشبكة.\n"
-        "Burp Suite: اختبار تطبيقات الويب.\n"
-        "OWASP ZAP: فحص أمان المواقع.\n"
-        "John: تدقيق كلمات المرور في المختبر.\n"
-        "Metasploit: التدريب في بيئات مصرح بها.\n\n"
-        "هذه شروحات تعريفية؛ تشغيل الأدوات يحتاج بيئة مناسبة."
+        "📡 <b>الشبكة وIP</b>\n"
+        "مهم: عنوان IP العام المعروض هنا هو عنوان خادم البوت، وليس IP هاتفك.\n"
+        "فحص الشبكة الحالية يحتاج تطبيقاً/خدمة مساعدة تعمل داخل نفس شبكة الجهاز.",
+        reply_markup=kb
     )
 
-@bot.message_handler(func=lambda m: m.text == "🧪 مختبر الاختراق الأخلاقي")
-def lab(message):
-    bot.send_message(
-        message.chat.id,
-        "🧪 مختبرات التدريب:\n"
-        "• OWASP Juice Shop\n"
-        "• DVWA\n"
-        "• TryHackMe\n"
-        "• Hack The Box\n"
-        "• OverTheWire\n\n"
-        "تدرّب فقط على المختبرات المخصصة لذلك."
-    )
-
-@bot.message_handler(func=lambda m: m.text == "🔍 شرح الثغرات")
-def vulnerabilities(message):
-    bot.send_message(
-        message.chat.id,
-        "📚 دروس الثغرات:\n"
-        "• SQL Injection\n"
-        "• XSS\n"
-        "• CSRF\n"
-        "• IDOR\n"
-        "• SSRF\n"
-        "• Broken Authentication\n\n"
-        "أشرح لك المفهوم والوقاية والتطبيق داخل مختبر آمن."
-    )
-
-@bot.message_handler(func=lambda m: m.text == "🛡️ نصائح الحماية")
-def protection(message):
-    bot.send_message(
-        message.chat.id,
-        "🛡️ نصائح حماية:\n"
-        "1. استخدم كلمات مرور قوية.\n"
-        "2. فعّل المصادقة الثنائية.\n"
-        "3. حدّث أجهزتك.\n"
-        "4. لا تفتح الروابط المشبوهة.\n"
-        "5. راجع صلاحيات التطبيقات."
-    )
-
-@bot.message_handler(func=lambda m: m.text == "📚 أوامر Linux")
-def linux(message):
-    bot.send_message(
-        message.chat.id,
-        "🐧 أوامر Linux التعليمية:\n\n"
-        "pwd - عرض المسار الحالي\n"
-        "ls - عرض الملفات\n"
-        "cd - تغيير المجلد\n"
-        "mkdir - إنشاء مجلد\n"
-        "cat - قراءة ملف نصي\n"
-        "whoami - اسم المستخدم\n"
-        "ip addr - معلومات الشبكة\n"
-        "ping - اختبار الاتصال"
-    )
-
-# ---------------- NETWORK ----------------
-
-@bot.message_handler(func=lambda m: m.text == "📡 مراقبة الشبكة")
-def network(message):
-    submenu(message.chat.id, "📡 مراقبة الشبكة", [
-        "🌐 فحص DNS",
-        "🔍 معلومات IP",
-        "🔐 فحص SSL",
-        "📋 معلومات الشبكة",
-        "📡 شرح مراقبة الأجهزة"
-    ])
-
-@bot.message_handler(func=lambda m: m.text == "🌐 فحص DNS")
-def dns(message):
-    msg = bot.send_message(message.chat.id, "أرسل اسم النطاق:")
-    bot.register_next_step_handler(msg, dns_check)
-
-def dns_check(message):
-    try:
-        domain = message.text.strip()
-        records = socket.getaddrinfo(domain, None)
-        ips = sorted(set(x[4][0] for x in records))
-        bot.reply_to(message, "نتائج DNS:\n" + "\n".join(ips))
-    except Exception:
-        bot.reply_to(message, "تعذر العثور على النطاق.")
-
-@bot.message_handler(func=lambda m: m.text == "🔍 معلومات IP")
-def ip_info(message):
-    msg = bot.send_message(message.chat.id, "أرسل عنوان IP:")
-    bot.register_next_step_handler(msg, ip_check)
-
-def ip_check(message):
-    try:
-        addr = ipaddress.ip_address(message.text.strip())
-        bot.reply_to(
-            message,
-            f"IP: {addr}\n"
-            f"الإصدار: IPv{addr.version}\n"
-            f"خاص: {'نعم' if addr.is_private else 'لا'}"
+@bot.callback_query_handler(func=lambda c: c.data.startswith("net_"))
+def network_callbacks(call):
+    bot.answer_callback_query(call.id)
+    uid = call.from_user.id
+    if call.data == "net_public":
+        try:
+            ip = get_public_ip()
+            bot.send_message(call.message.chat.id, f"IP العام لخادم البوت: <code>{safe_html(ip)}</code>")
+        except Exception as e:
+            bot.send_message(call.message.chat.id, f"تعذر جلب IP الخادم: {safe_html(e)}")
+    elif call.data == "net_manual":
+        set_state(uid, "manual_ip")
+        bot.send_message(call.message.chat.id, "أرسل عنوان IP لفحص صحته ونوعه (خاص/عام).")
+    elif call.data == "net_local":
+        bot.send_message(
+            call.message.chat.id,
+            "فحص الشبكة الحالية غير متاح من بوت سحابي وحده. يلزم تثبيت عميل محلي على جهاز داخل الشبكة، "
+            "ثم يرسل نتائج الأجهزة المصرح بها إلى البوت. لا يمكن للبوت قراءة شبكة هاتفك مباشرة."
         )
-    except Exception:
-        bot.reply_to(message, "عنوان IP غير صحيح.")
 
-@bot.message_handler(func=lambda m: m.text == "🔐 فحص SSL")
-def ssl_tool(message):
-    msg = bot.send_message(message.chat.id, "أرسل اسم الموقع:")
-    bot.register_next_step_handler(msg, ssl_check)
-
-def ssl_check(message):
-    try:
-        host = message.text.strip().replace("https://", "").split("/")[0]
-        context = ssl.create_default_context()
-        with socket.create_connection((host, 443), timeout=8) as sock:
-            with context.wrap_socket(sock, server_hostname=host) as secure:
-                cert = secure.getpeercert()
-        bot.reply_to(
-            message,
-            "شهادة SSL:\n"
-            f"الموقع: {host}\n"
-            f"تنتهي: {cert.get('notAfter', 'غير معروف')}"
-        )
-    except Exception:
-        bot.reply_to(message, "تعذر التحقق من SSL.")
-
-@bot.message_handler(func=lambda m: m.text == "📋 معلومات الشبكة")
-def network_info(message):
-    bot.send_message(
-        message.chat.id,
-        "📋 معلومات الشبكة:\n"
-        "يمكن عرض معلومات IP وDNS من الأدوات أعلاه.\n"
-        "اكتشاف أجهزة الراوتر وMAC يحتاج برنامجًا مساعدًا "
-        "داخل شبكة البيت أو واجهة الراوتر."
-    )
-
-@bot.message_handler(func=lambda m: m.text == "📡 شرح مراقبة الأجهزة")
-def devices(message):
-    bot.send_message(
-        message.chat.id,
-        "📡 مراقبة الأجهزة:\n"
-        "يمكن ربط البوت براوتر China Unicom أو جهاز مساعد.\n"
-        "عند الربط يمكن عرض الأجهزة التي يكشفها المصدر:\n"
-        "IP وMAC واسم الجهاز والشركة المصنعة.\n\n"
-        "هذه الميزة تحتاج ربطًا خارجيًا ولم تُفعّل بعد."
-    )
-
-# ---------------- OSINT ----------------
-
-@bot.message_handler(func=lambda m: m.text == "🔎 OSINT")
-def osint(message):
-    submenu(message.chat.id, "🔎 أدوات OSINT", [
-        "🌍 تحليل نطاق",
-        "👤 معلومات اسم مستخدم",
-        "📖 أدوات OSINT التعليمية"
+@bot.message_handler(func=lambda m: m.text == "👤 مولّد اليوزرات")
+def usernames_menu(message):
+    kb = inline_menu([
+        ("ثلاثي", "user_3"),
+        ("رباعي", "user_4"),
+        ("إيقاف التوليد", "user_stop"),
     ])
+    bot.send_message(
+        message.chat.id,
+        "👤 <b>مولّد اليوزرات</b>\n"
+        "يولّد اقتراحات من حروف وأرقام. لا يدّعي التوفر؛ فحص التوفر الفعلي يتطلب وسيلة رسمية متاحة من المنصة.",
+        reply_markup=kb
+    )
 
-@bot.message_handler(func=lambda m: m.text == "🌍 تحليل نطاق")
-def domain_tool(message):
-    msg = bot.send_message(message.chat.id, "أرسل اسم النطاق:")
-    bot.register_next_step_handler(msg, domain_check)
-
-def domain_check(message):
-    try:
-        host = message.text.strip().replace("https://", "").replace("http://", "").split("/")[0]
-        ips = socket.gethostbyname_ex(host)[2]
-        bot.reply_to(message, f"النطاق: {host}\nIP:\n" + "\n".join(ips))
-    except Exception:
-        bot.reply_to(message, "تعذر تحليل النطاق.")
-
-@bot.message_handler(func=lambda m: m.text == "👤 معلومات اسم مستخدم")
-def username_info(message):
-    msg = bot.send_message(message.chat.id, "أرسل اسم المستخدم:")
-    bot.register_next_step_handler(msg, username_result)
-
-def username_result(message):
-    username = message.text.strip().lstrip("@")
-    if not re.fullmatch(r"[A-Za-z0-9._]{1,30}", username):
-        bot.reply_to(message, "اسم المستخدم غير صالح.")
+@bot.callback_query_handler(func=lambda c: c.data.startswith("user_"))
+def username_callbacks(call):
+    bot.answer_callback_query(call.id)
+    uid = call.from_user.id
+    if call.data == "user_stop":
+        clear_state(uid)
+        bot.send_message(call.message.chat.id, "تم إيقاف التوليد.")
         return
-    bot.reply_to(
-        message,
-        f"اسم المستخدم: @{username}\n"
-        "هذا فحص تنسيق فقط، وليس تأكيدًا لوجود الحساب."
+    length = 3 if call.data == "user_3" else 4
+    set_state(uid, {"mode": "user_batch", "length": length})
+    rows = [make_username(length) for _ in range(USERNAME_BATCH_SIZE)]
+    bot.send_message(
+        call.message.chat.id,
+        "دفعة اقتراحات (10):\n" + "\n".join(f"<code>{x}</code>" for x in rows) +
+        "\n\nأرسل «دفعة» للحصول على 10 أخرى، أو /cancel للإيقاف."
     )
 
-@bot.message_handler(func=lambda m: m.text == "📖 أدوات OSINT التعليمية")
-def osint_guide(message):
+@bot.message_handler(func=lambda m: m.text == "🔐 كلمات المرور وHash")
+def passwords_menu(message):
+    kb = inline_menu([
+        ("توليد كلمة مرور", "pw_generate"),
+        ("تحليل قوة كلمة مرور", "pw_strength"),
+        ("تحليل Hash", "pw_hash"),
+        ("إنشاء قاموس تجريبي TXT", "pw_dictionary"),
+    ])
+    bot.send_message(message.chat.id, "🔐 اختر أداة:", reply_markup=kb)
+
+@bot.callback_query_handler(func=lambda c: c.data.startswith("pw_"))
+def password_callbacks(call):
+    bot.answer_callback_query(call.id)
+    uid = call.from_user.id
+    if call.data == "pw_generate":
+        pw = generate_password()
+        bot.send_message(call.message.chat.id, f"كلمة مرور عشوائية:\n<code>{pw}</code>\nالقوة: قوية")
+    elif call.data == "pw_strength":
+        set_state(uid, "pw_strength")
+        bot.send_message(call.message.chat.id, "أرسل كلمة المرور لفحص قوتها. لا ترسل كلمة مرور تستخدمها فعلياً؛ استخدم مثالاً تجريبياً.")
+    elif call.data == "pw_hash":
+        set_state(uid, "hash")
+        bot.send_message(call.message.chat.id, "أرسل سلسلة Hash تجريبية لتحديد نوعها المحتمل. لن نحاول كسرها.")
+    elif call.data == "pw_dictionary":
+        # Safe demo wordlist only; intentionally not a million-entry credential list.
+        words = [
+            "ExamplePassword123!", "TrainingOnly2026!", "BlueSky_Demo7",
+            "LabAccount#42", "SafePractice!908", "SamplePhrase_2026"
+        ]
+        content = "\n".join(words).encode("utf-8")
+        bio = __import__("io").BytesIO(content)
+        bio.name = "MR3TO_training_wordlist.txt"
+        bot.send_document(call.message.chat.id, bio, caption="قاموس تدريبي صغير لأغراض اختبار محلي. لا تستخدمه لتجربة تسجيل الدخول على خدمات الآخرين.")
+
+@bot.message_handler(func=lambda m: m.text == "🌐 فحص المواقع")
+def website_menu(message):
+    set_state(message.from_user.id, "website")
     bot.send_message(
         message.chat.id,
-        "أدوات OSINT:\n"
-        "Whois - بيانات تسجيل النطاق.\n"
-        "Amass - اكتشاف النطاقات الفرعية المصرح بها.\n"
-        "theHarvester - جمع معلومات عامة.\n"
-        "Sherlock - البحث عن أسماء مستخدمين عامة.\n"
-        "هذه الأدوات تحتاج إعدادًا وربطًا خارجيًا."
+        "🌐 أرسل رابط موقع تملكه أو لديك تصريح بفحصه.\n"
+        "سيتم تنفيذ فحص أولي لـ DNS وHTTPS وشهادة TLS فقط؛ ليس فحص ثغرات كاملاً."
     )
-
-# ---------------- WEBSITE ----------------
-
-@bot.message_handler(func=lambda m: m.text == "🌍 فحص المواقع")
-def website(message):
-    submenu(message.chat.id, "🌍 تحليل المواقع", [
-        "🛡️ تحليل رابط",
-        "🔐 فحص SSL"
-    ])
-
-@bot.message_handler(func=lambda m: m.text == "🛡️ تحليل رابط")
-def link(message):
-    msg = bot.send_message(message.chat.id, "أرسل الرابط:")
-    bot.register_next_step_handler(msg, link_check)
-
-def link_check(message):
-    try:
-        url = message.text.strip()
-        parsed = urlparse(url)
-        if parsed.scheme not in ("http", "https") or not parsed.hostname:
-            raise ValueError()
-        bot.reply_to(
-            message,
-            f"الرابط: {url}\n"
-            f"النطاق: {parsed.hostname}\n"
-            f"HTTPS: {'نعم' if parsed.scheme == 'https' else 'لا'}\n"
-            "هذا تحليل أولي ولا يثبت سلامة الموقع."
-        )
-    except Exception:
-        bot.reply_to(message, "الرابط غير صحيح.")
-
-# ---------------- SOCIAL ----------------
-
-@bot.message_handler(func=lambda m: m.text == "📱 TikTok")
-def tiktok(message):
-    submenu(message.chat.id, "📱 TikTok", [
-        "🎲 توليد يوزرات TikTok",
-        "📖 معلومات TikTok",
-        "🆘 مساعدة استعادة TikTok"
-    ])
-
-@bot.message_handler(func=lambda m: m.text == "📸 Instagram")
-def instagram(message):
-    submenu(message.chat.id, "📸 Instagram", [
-        "📖 معلومات Instagram",
-        "🆘 مساعدة استعادة Instagram"
-    ])
-
-@bot.message_handler(func=lambda m: m.text == "👻 Snapchat")
-def snapchat(message):
-    submenu(message.chat.id, "👻 Snapchat", [
-        "📖 معلومات Snapchat",
-        "🆘 مساعدة استعادة Snapchat"
-    ])
-
-@bot.message_handler(func=lambda m: m.text in [
-    "📖 معلومات TikTok", "📖 معلومات Instagram", "📖 معلومات Snapchat"
-])
-def social_info(message):
-    bot.send_message(
-        message.chat.id,
-        "يمكن تحليل معلومات وروابط عامة ومساعدتك في إعدادات الخصوصية والأمان.\n"
-        "لا نوفر الدخول إلى حسابات الآخرين أو تجاوز حماية المنصات."
-    )
-
-@bot.message_handler(func=lambda m: m.text in [
-    "🆘 مساعدة استعادة TikTok",
-    "🆘 مساعدة استعادة Instagram",
-    "🆘 مساعدة استعادة Snapchat"
-])
-def recovery(message):
-    bot.send_message(
-        message.chat.id,
-        "🆘 لاستعادة حسابك:\n"
-        "استخدم خيار استعادة الحساب الرسمي داخل التطبيق.\n"
-        "لا تشارك كلمة المرور أو رمز التحقق مع أي شخص."
-    )
-
-# ---------------- USERNAMES ----------------
-
-@bot.message_handler(func=lambda m: m.text == "👤 مولد اليوزرات")
-def usernames(message):
-    submenu(message.chat.id, "👤 مولد اليوزرات", [
-        "🎲 توليد يوزرات ثلاثية",
-        "🎲 توليد يوزرات رباعية"
-    ])
-
-def generate_usernames(length):
-    chars = string.ascii_lowercase + string.digits
-    return sorted({
-        "".join(secrets.choice(chars) for _ in range(length))
-        for _ in range(25)
-    })
-
-@bot.message_handler(func=lambda m: m.text in [
-    "🎲 توليد يوزرات ثلاثية", "🎲 توليد يوزرات رباعية"
-])
-def generate(message):
-    length = 3 if "ثلاثية" in message.text else 4
-    names = generate_usernames(length)
-    bot.send_message(
-        message.chat.id,
-        "اليوزرات المقترحة:\n" + "\n".join("@" + n for n in names) +
-        "\n\nالتوليد لا يؤكد أن الاسم متاح."
-    )
-
-# ---------------- PASSWORDS ----------------
-
-@bot.message_handler(func=lambda m: m.text == "🔐 كلمات المرور")
-def passwords(message):
-    submenu(message.chat.id, "🔐 أدوات كلمات المرور", [
-        "🔑 توليد كلمة مرور",
-        "💪 اختبار قوة كلمة مرور"
-    ])
-
-@bot.message_handler(func=lambda m: m.text == "🔑 توليد كلمة مرور")
-def password_generate(message):
-    alphabet = string.ascii_letters + string.digits + "!@#$%^&*"
-    value = "".join(secrets.choice(alphabet) for _ in range(20))
-    bot.send_message(message.chat.id, f"كلمة المرور:\n`{value}`", parse_mode="Markdown")
-
-@bot.message_handler(func=lambda m: m.text == "💪 اختبار قوة كلمة مرور")
-def password_strength(message):
-    msg = bot.send_message(message.chat.id, "أدخل كلمة تجريبية لا تستخدمها لحساباتك:")
-    bot.register_next_step_handler(msg, check_strength)
-
-def check_strength(message):
-    value = message.text
-    score = sum([
-        len(value) >= 12,
-        bool(re.search(r"[a-z]", value)),
-        bool(re.search(r"[A-Z]", value)),
-        bool(re.search(r"[0-9]", value)),
-        bool(re.search(r"[^a-zA-Z0-9]", value))
-    ])
-    level = ["ضعيفة جدًا", "ضعيفة", "متوسطة", "جيدة", "قوية", "قوية جدًا"][score]
-    bot.reply_to(message, f"تقييم القوة: {level}\nلا تشارك كلمات مرورك الحقيقية.")
-
-# ---------------- FILES ----------------
 
 @bot.message_handler(func=lambda m: m.text == "📂 تحليل الملفات")
-def files(message):
+def files_menu(message):
     bot.send_message(
         message.chat.id,
-        "📂 تحليل الملفات:\n"
-        "ExifTool: بيانات الصور.\n"
-        "YARA: قواعد كشف الملفات المشبوهة.\n"
-        "Binwalk: تحليل ملفات Firmware.\n"
-        "APKTool: تحليل تطبيقات Android.\n\n"
-        "هذه الأدوات تحتاج محرك تحليل خارجيًا، ولم يتم ربطها بعد."
+        "📂 أرسل ملفاً (حد أقصى 15MB) لتحليل النوع والحجم وبصمة SHA-256 وبعض المؤشرات الأولية.\n"
+        "لا يشغّل البوت الملفات ولا يثبت أنها سليمة. لا ترسل ملفات شخصية أو سرية."
     )
+    set_state(message.from_user.id, "await_file")
 
-# ---------------- AI ----------------
+@bot.message_handler(content_types=["document"])
+def receive_document(message):
+    uid = message.from_user.id
+    if get_state(uid) != "await_file":
+        bot.reply_to(message, "افتح قسم تحليل الملفات أولاً ثم أرسل الملف.")
+        return
+    doc = message.document
+    if doc.file_size and doc.file_size > MAX_FILE_SIZE:
+        bot.reply_to(message, "حجم الملف يتجاوز حد هذا الإصدار (15MB).")
+        return
+    try:
+        info = bot.get_file(doc.file_id)
+        data = bot.download_file(info.file_path)
+        import tempfile
+        suffix = os.path.splitext(doc.file_name or "upload.bin")[1]
+        fd, path = tempfile.mkstemp(suffix=suffix)
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(data)
+            report = file_report(path, doc.file_name or "uploaded_file")
+        finally:
+            try: os.remove(path)
+            except OSError: pass
+        findings = "\n".join("• " + safe_html(x) for x in report["findings"])
+        bot.send_message(
+            message.chat.id,
+            "📂 <b>تقرير أولي</b>\n"
+            f"الاسم: <code>{safe_html(report['name'])}</code>\n"
+            f"الامتداد: {safe_html(report['extension'])}\n"
+            f"الحجم: {report['size']} bytes\n"
+            f"SHA-256: <code>{report['sha256']}</code>\n\n"
+            f"الملاحظات:\n{findings}\n\n"
+            "النتيجة: <b>غير محسومة</b> — هذا ليس محرك مكافحة فيروسات."
+        )
+    except Exception as e:
+        bot.reply_to(message, f"تعذر تحليل الملف: {safe_html(e)}")
+    finally:
+        clear_state(uid)
 
-@bot.message_handler(func=lambda m: m.text == "🤖 الذكاء الاصطناعي")
-def ai(message):
+@bot.message_handler(func=lambda m: m.text == "🧪 مختبر الأجهزة")
+def device_lab(message):
     bot.send_message(
         message.chat.id,
-        "🤖 مساعد الذكاء الاصطناعي:\n"
-        "قسم مخصص لشرح الثغرات والأوامر ونتائج الفحوصات.\n"
-        "يحتاج إضافة مفتاح API لخدمة ذكاء اصطناعي حتى يعمل."
+        "🧪 <b>مختبر الأجهزة iPhone وAndroid</b>\n"
+        "يمكن إضافة اقتران بموافقة صاحب الجهاز ومشاركة موقع يفعّلها المستخدم بنفسه، "
+        "وعرض معلومات يشاركها التطبيق بوضوح.\n"
+        "لا يوجد تحكم خفي أو تتبع دون موافقة، ولا يمكن لرسالة تيليجرام وحدها التحكم بالهاتف."
     )
 
-# ---------------- ACADEMY ----------------
+@bot.message_handler(func=lambda m: m.text == "🤖 المساعد الذكي")
+def ai_menu(message):
+    bot.send_message(
+        message.chat.id,
+        "🤖 <b>المساعد المحلي</b>\n"
+        "هذا الإصدار لا يحتوي نموذجاً لغوياً بمستوى ChatGPT أو DeepSeek. "
+        "تشغيل نموذج محلي حقيقي يتطلب خادماً بموارد مناسبة (خصوصاً RAM/CPU/GPU) وتثبيت النموذج عليه. "
+        "حالياً أستطيع عرض إرشادات ثابتة فقط من دون API أو نموذج مثبت."
+    )
 
-@bot.message_handler(func=lambda m: m.text == "🎓 أكاديمية الاختراق")
+@bot.message_handler(func=lambda m: m.text == "🎓 الأكاديمية")
 def academy(message):
-    submenu(message.chat.id, "🎓 أكاديمية الاختراق الأخلاقي", [
-        "📘 الدرس الأول: أساسيات الشبكات",
-        "📘 الدرس الثاني: Linux",
-        "📘 الدرس الثالث: DNS و IP",
-        "📘 الدرس الرابع: أمن المواقع",
-        "📘 الدرس الخامس: SQL Injection",
-        "📘 الدرس السادس: XSS",
-        "🏆 تحديات CTF"
+    kb = inline_menu([
+        ("أساسيات الشبكات", "lesson_network"),
+        ("Linux وKali", "lesson_linux"),
+        ("أمن الويب", "lesson_web"),
+        ("CTF ومختبرات", "lesson_ctf"),
     ])
+    bot.send_message(message.chat.id, "🎓 اختر درساً:", reply_markup=kb)
 
-LESSONS = {
-    "📘 الدرس الأول: أساسيات الشبكات":
-        "الشبكات تربط الأجهزة لتبادل البيانات. تعلّم IP وTCP وUDP وDNS.",
-    "📘 الدرس الثاني: Linux":
-        "Linux نظام تشغيل مهم في الأمن السيبراني. ابدأ بأوامر pwd وls وcd وmkdir.",
-    "📘 الدرس الثالث: DNS و IP":
-        "DNS يحوّل أسماء النطاقات إلى عناوين IP. عنوان IP يحدد واجهة اتصال على الشبكة.",
-    "📘 الدرس الرابع: أمن المواقع":
-        "تعلم HTTPS وCookies وHeaders والتحقق من المدخلات.",
-    "📘 الدرس الخامس: SQL Injection":
-        "ثغرة تنتج عن إدخال بيانات غير آمنة في استعلام قاعدة البيانات. الوقاية باستخدام الاستعلامات المعلّمة.",
-    "📘 الدرس السادس: XSS":
-        "تنفيذ نص غير موثوق في المتصفح. الوقاية بترميز المخرجات والتحقق من المدخلات.",
-    "🏆 تحديات CTF":
-        "ابدأ بتحديات تعليمية في OverTheWire وTryHackMe وHack The Box."
-}
+@bot.callback_query_handler(func=lambda c: c.data.startswith("lesson_"))
+def lesson_callbacks(call):
+    bot.answer_callback_query(call.id)
+    lessons = {
+        "lesson_network": "الشبكات: IP وDNS وGateway وSubnet وTCP/UDP. ابدأ بمختبر محلي تملكه.",
+        "lesson_linux": "Linux: تعلّم pwd وls وcd وcat وgrep وchmod وإدارة الحزم.",
+        "lesson_web": "أمن الويب: تعلّم HTTP والجلسات وXSS وSQLi ضمن تطبيقات تدريبية محلية.",
+        "lesson_ctf": "CTF: استخدم منصات وتحديات مصممة للتدريب، ولا تختبر أنظمة حقيقية دون إذن."
+    }
+    bot.send_message(call.message.chat.id, "🎓 " + lessons.get(call.data, "درس غير متاح."))
 
-@bot.message_handler(func=lambda m: m.text in LESSONS)
-def lesson(message):
-    bot.send_message(message.chat.id, LESSONS[message.text])
-
-# ---------------- SETTINGS ----------------
-
-@bot.message_handler(func=lambda m: m.text == "⚙️ الإعدادات")
-def settings(message):
-    submenu(message.chat.id, "⚙️ الإعدادات", [
-        "🌍 اللغات المتاحة",
-        "ℹ️ معلومات البوت",
-        "🔔 الإشعارات"
-    ])
-
-@bot.message_handler(func=lambda m: m.text == "🌍 اللغات المتاحة")
-def languages(message):
+@bot.message_handler(func=lambda m: m.text == "🔎 OSINT")
+def osint_menu(message):
     bot.send_message(
         message.chat.id,
-        "🌍 اللغات المقترحة:\n"
-        "العربية 🇸🇦\nEnglish 🇬🇧\n中文 🇨🇳\nDeutsch 🇩🇪\n"
-        "Français 🇫🇷\nEspañol 🇪🇸\nTürkçe 🇹🇷\n"
-        "Русский 🇷🇺\n日本語 🇯🇵\n한국어 🇰🇷\n"
-        "हिन्दी 🇮🇳\nاردو 🇵🇰\nBahasa Indonesia 🇮🇩\n"
-        "Português 🇵🇹\n\n"
-        "واجهة هذه النسخة عربية؛ تفعيل الترجمات يحتاج إضافة ملفات ترجمة."
+        "🔎 <b>OSINT</b>\n"
+        "يمكن استخدامه لجمع معلومات عامة عن نطاقات تملكها أو لأغراض بحثية مشروعة. "
+        "الربط مع Whois وAmass وtheHarvester وSherlock يحتاج تثبيت الأدوات أو خدمة منفصلة."
     )
 
-@bot.message_handler(func=lambda m: m.text in ["ℹ️ معلومات البوت", "🔔 الإشعارات"])
-def settings_info(message):
-    bot.send_message(message.chat.id, "MadArSecurityBot\nإصدار تجريبي موسّع.")
-
-# ---------------- REPORTS ----------------
-
-@bot.message_handler(func=lambda m: m.text == "📊 التقارير")
-def reports(message):
+@bot.message_handler(func=lambda m: m.text == "🔔 الإشعارات")
+def notifications(message):
+    uid = message.from_user.id
+    notification_subscribers.add(uid)
     bot.send_message(
         message.chat.id,
-        "📊 التقارير:\n"
-        "يمكنك استخدام نتائج الأدوات أعلاه.\n"
-        "الحفظ التلقائي والتصدير PDF يحتاجان إضافة قاعدة بيانات."
+        "🔔 تم تسجيل اشتراكك في إشعارات هذا البوت داخل ذاكرة التشغيل الحالية.\n"
+        "تنبيه: الاشتراك لا يستمر بعد إعادة تشغيل الخادم في هذا الإصدار، "
+        "ولا توجد آلية نشر تحديثات تلقائية حتى يضيف المدير تحديثاً."
     )
 
-# ---------------- UNKNOWN ----------------
+@bot.message_handler(commands=["announce"])
+def announce(message):
+    if message.from_user.id not in ADMIN_IDS:
+        bot.reply_to(message, "هذا الأمر للمدير فقط.")
+        return
+    text = message.text.partition(" ")[2].strip()
+    if not text:
+        bot.reply_to(message, "استخدم: /announce نص الإشعار")
+        return
+    sent = 0
+    for uid in list(notification_subscribers):
+        try:
+            bot.send_message(uid, "🔔 <b>تحديث جديد من MR3TO</b>\n" + safe_html(text))
+            sent += 1
+        except Exception:
+            pass
+    bot.reply_to(message, f"تم إرسال الإشعار إلى {sent} مشتركاً في الذاكرة الحالية.")
 
-@bot.message_handler(func=lambda m: True)
-def unknown(message):
-    home(message.chat.id, "لم أفهم طلبك. اختر قسمًا من القائمة.")
+@bot.message_handler(func=lambda m: True, content_types=["text"])
+def text_router(message):
+    uid = message.from_user.id
+    state = get_state(uid)
+    text = (message.text or "").strip()
 
-print("MadArSecurityBot is running")
-bot.infinity_polling(skip_pending=True)
+    if state == "manual_ip":
+        try:
+            ip = ipaddress.ip_address(text)
+            kind = "خاص" if ip.is_private else "عام"
+            if ip.is_loopback: kind = "Loopback"
+            if ip.is_link_local: kind = "Link-local"
+            bot.reply_to(message, f"العنوان صحيح: <code>{ip}</code>\nالنوع: {kind}")
+        except ValueError:
+            bot.reply_to(message, "صيغة IP غير صحيحة. مثال: 192.168.1.1")
+        clear_state(uid)
+        return
+
+    if state == "pw_strength":
+        bot.reply_to(message, f"تقدير القوة: <b>{password_strength(text)}</b>\nلا تشارك كلمات مرورك الحقيقية.")
+        clear_state(uid)
+        return
+
+    if state == "hash":
+        bot.reply_to(message, f"النوع المحتمل: <b>{safe_html(probable_hash_type(text))}</b>\nلا يمكن استنتاج النص الأصلي من نوع الهاش وحده.")
+        clear_state(uid)
+        return
+
+    if state == "website":
+        try:
+            result = basic_url_check(text)
+            lines = [
+                "🌐 <b>فحص أولي للموقع</b>",
+                f"النطاق: <code>{safe_html(result['host'])}</code>",
+                f"HTTPS: {'نعم' if result['https'] else 'لا'}",
+                f"DNS: {'تم' if result['resolved'] else 'تعذر'}",
+                "العناوين: " + (", ".join(result["ips"]) if result["ips"] else "لا يوجد"),
+            ]
+            if result["https"]:
+                try:
+                    cert = basic_ssl_check(result["host"])
+                    lines.append(f"TLS: {safe_html(cert['tls'])}")
+                    lines.append(f"انتهاء الشهادة: {safe_html(cert['expires'])}")
+                except Exception:
+                    lines.append("تعذر قراءة شهادة TLS.")
+            lines.extend("• " + safe_html(n) for n in result["notes"])
+            bot.reply_to(message, "\n".join(lines))
+        except Exception as e:
+            bot.reply_to(message, f"تعذر فحص الرابط: {safe_html(e)}")
+        clear_state(uid)
+        return
+
+    if isinstance(state, dict) and state.get("mode") == "user_batch":
+        if text.lower() in {"دفعة", "التالي", "next"}:
+            length = state["length"]
+            rows = [make_username(length) for _ in range(USERNAME_BATCH_SIZE)]
+            bot.reply_to(message, "دفعة جديدة:\n" + "\n".join(f"<code>{x}</code>" for x in rows))
+        else:
+            bot.reply_to(message, "أرسل «دفعة» للحصول على 10 اقتراحات أخرى أو /cancel للإيقاف.")
+        return
+
+    bot.reply_to(message, "اختر قسماً من القائمة أو أرسل /start لعرض القائمة.")
+
+print("MadArSecurityBot (MR3TO) is running.")
+bot.infinity_polling(skip_pending=True, timeout=30, long_polling_timeout=30)
